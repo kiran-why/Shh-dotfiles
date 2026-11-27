@@ -12,6 +12,7 @@ apps|Application leftovers
 backups|Old backups
 large|Large files'
 deb_proc_root=/proc
+deb_cleaning=0
 
 # Keep printable paths readable. Octal escapes round-trip through printf '%b'.
 deb_escape() {
@@ -588,7 +589,8 @@ deb_view() {
         }
         END {
             if(mode=="list" && !objects && !notices) print "No candidates found in completed checks."
-            if(mode=="selection") printf "Selected: %d | Installed: %s | Logical: %s | Allocated: %s | Unknown sizes: %d\n",picked,bytes(sums["selected","installed"]+0),bytes(sums["selected","logical"]+0),bytes(sums["selected","allocated"]+0),missing
+            if(mode=="selection" && filter=="clean") printf "Selected archives: %d | Logical size: %.0f bytes\n",picked,sums["selected","logical"]+0
+            else if(mode=="selection") printf "Selected: %d | Installed: %s | Logical: %s | Allocated: %s | Unknown sizes: %d\n",picked,bytes(sums["selected","installed"]+0),bytes(sums["selected","logical"]+0),bytes(sums["selected","allocated"]+0),missing
             if(mode=="selection" && (picked_partial || picked_rounded)) printf "Partial sizes: %d | Rounded only: %d\n", picked_partial,picked_rounded
             if(mode!="summary" && mode!="counts") exit
             for(i=1;i<=ncat;i++) {
@@ -648,9 +650,35 @@ deb_show() {
     printf '%s\n' "$2" | fzf --ansi --no-input --border-label=" $1 " --header='Esc: back' >/dev/null || :
 }
 
+deb_archive_chain() (
+    local dir=$1 entry chain=''
+    while :; do
+        [ -d "$dir" ] && [ ! -L "$dir" ] || return 2
+        entry=$(stat -c '%d:%i:%f:%u:%g' "$dir") || return 1
+        chain="$chain/$entry"
+        [ "$dir" != / ] || break
+        dir=${dir%/*}; dir=${dir:-/}
+    done
+    printf '%s\n' "$chain"
+)
+
+deb_cleanup_chain() {
+    [ "$1" = "$deb_cleanup_root" ] && shh_safe_directory "$1" "$deb_cleanup_uid" && deb_archive_chain "$1"
+}
+
+# KISS writes directly to the final name, including while the archive is incomplete.
+deb_cleanup_archive_contents() {
+    local path=$1 name=${1##*/} decoder
+    case "$path" in
+        *.tar.gz) decoder=gzip ;; *.tar.bz2) decoder=bzip2 ;; *.tar.xz|*.tar.lzma) decoder=xz ;;
+        *.tar.zst) decoder=zstd ;; *.tar.lz) decoder=lzip ;; *) return 1 ;;
+    esac
+    "$decoder" -t "$path" && tar -tf "$path" "./var/db/kiss/installed/${name%%@*}/manifest" >/dev/null
+}
+
 # Bind a cache record to its configured directory, ancestors and archive policy.
 deb_archive_guard() (
-    local encoded=$1 path dir root entry chain='' archive pkg version
+    local encoded=$1 mode=${2:-} path dir root entry chain archive pkg version
     path=$(printf '%b.' "$encoded"); path=${path%.}
     case "$path/" in */../*|*/./*|*//*|[!/]*) return 1 ;; esac
     [ -f "$path" ] && [ ! -L "$path" ] && [ "$(stat -c %h "$path")" = 1 ] || return 1
@@ -670,13 +698,10 @@ ROOTS
         }
         case "$path/" in "${root%/}/"*) return 1 ;; esac
     done
-    while :; do
-        [ -d "$dir" ] && [ ! -L "$dir" ] || return 2
-        entry=$(stat -c '%d:%i:%f:%u:%g' "$dir") || return 1
-        chain="$chain/$entry"
-        [ "$dir" != / ] || break
-        dir=${dir%/*}; dir=${dir:-/}
-    done
+    if [ "$mode" = clean ]; then
+        [ "$path" = "$encoded" ] && [ "$(stat -c '%u:%h' "$path")" = "$deb_cleanup_uid:1" ] || return 1
+        chain=$(deb_cleanup_chain "$dir") || return 1
+    else chain=$(deb_archive_chain "$dir") || return $?; fi
     [ "$(deb_owner "$path" 2>/dev/null)" = Unowned ] || return 1
     archive=$(deb_archive_id "$path") || return 1
     pkg=${archive%%"$tab"*}
@@ -685,6 +710,9 @@ ROOTS
         *"$deb_nl$pkg$deb_nl"*) version=$(deb_package_version "$pkg") && deb_version_valid "$version" || return 1 ;;
         *) version='!absent' ;;
     esac
+    if [ "$mode" = clean ]; then
+        [ "$version" = '!absent' ] && deb_cleanup_unowned "$path" "$pkg" || return 1
+    fi
     printf '%s|%s|%s|%s|%s\n' "$chain" "$deb_checked" "$deb_policy" "$version" "$(deb_escape "$archive")"
 )
 
@@ -722,7 +750,7 @@ PACKAGES
 
 # Prefix each original observation with operation, disposition, explanation and verification data.
 deb_plan() (
-    local old=$deb_records ids=$deb_selected checked=$deb_checked deb_verifying=1
+    local mode=${1:-} old=$deb_records ids=$deb_selected checked=$deb_checked deb_verifying=1
     local id row category encoded rest gate op verdict note guard fresh packages='' package_rows='' transaction='' invalid=0 seen=' '
     case "$ids" in *[!\ ]*) ;; *) return 0 ;; esac
     deb_settings_read
@@ -748,7 +776,11 @@ deb_plan() (
             continue
         elif [ "$category" = cache ]; then
             if [ "$deb_partial" = 1 ]; then note='Incomplete verification scan'
-            elif guard=$(deb_archive_guard "$encoded"); then verdict=Ready; note='Preview only'
+            elif [ "$mode" = clean ] && [ "$(printf '%s\n' "$row" | cut -f8)" != 'Not installed' ]; then
+                note='Package absence not verified'
+            elif guard=$(deb_archive_guard "$encoded" "$mode"); then
+                verdict=Ready
+                if [ "$mode" = clean ]; then note='Eligible for cleanup'; else note='Preview only'; fi
             else guard=-; note='Unverified archive ownership, type or directory'; fi
         fi
         [ "$category" != packages ] || invalid=1
@@ -766,11 +798,11 @@ PACKAGES
 )
 
 deb_preview() (
-    local plan=$1 deb_records deb_selected category encoded op verdict note guard rest pkg reason size owner risk shown=''
+    local plan=$1 mode=${2:-} deb_records deb_selected category encoded op verdict note guard rest pkg reason size owner risk shown=''
     [ -n "$plan" ] || { echo 'No actions selected'; return; }
     deb_records=$(printf '%s\n' "$plan" | cut -f5-)
     deb_selected=$(printf '%s\n' "$plan" | awk '{printf " %d",NR} END {print " "}')
-    deb_view selection
+    deb_view selection "$mode"
     while IFS="$tab" read -r op verdict note guard category encoded reason size owner risk rest; do
         printf '%s: %s — %s (%s)\n' "$verdict" "$encoded" "$note" "$op"
         printf '  %s | %s\n' "$reason" "$risk"
@@ -784,25 +816,48 @@ deb_preview() (
     done <<PLAN
 $plan
 PLAN
-    echo 'Preview only. Real cleanup is blocked.'
+    if [ "$mode" != clean ]; then echo 'Preview only. No files or packages will be removed.'; fi
 )
 
-# Test execution uses the exact plan shown here, including blocked entries.
 deb_confirm() {
-    local answer
+    local mode=${2:-} answer expected=y
     [ -n "$1" ] || return 1
     [ -t 0 ] && [ -t 2 ] || { echo 'Interactive terminal required for confirmation' >&2; return 1; }
-    deb_preview "$1" >&2 || return 1
-    printf 'Confirm selected operations? [y/N] ' >&2
-    IFS= read -r answer && [ "$answer" = y ]
+    deb_preview "$1" "$mode" >&2 || return 1
+    if [ "$mode" = clean ]; then
+        if printf '%s\n' "$1" | awk -F '\t' '$1!="unlink-archive" || $2!="Ready" || $5!="cache" || $12!="Not installed" {exit 1}'; then
+            printf '%s\n' 'Stop all standalone KISS operations before continuing. They can start after the last check and do not share the Shhware lock.' \
+                'The path check and deletion are separate. Deletion cannot be undone.' \
+                'These archives may be needed for offline installation.' >&2
+            printf 'Type DELETE to remove the listed archives: ' >&2
+            expected=DELETE
+        else
+            echo 'Cleanup blocked: selection changed or cannot be verified' >&2
+            return 1
+        fi
+    else printf 'Confirm selected operations? [y/N] ' >&2; fi
+    IFS= read -r answer && [ "$answer" = "$expected" ]
 }
 
-# A fixture supplies its own executor in the test shell.
-deb_execute_archive() { return 125; }
+# Read the start time of the original CLI even from a worker shell.
+deb_cleanup_launcher() (
+    local stat
+    IFS= read -r stat </proc/"$$"/stat || return 1
+    set -f
+    set -- ${stat##*) }
+    [ "$#" -ge 20 ] && [ "$1" != Z ] && [ "$1" != X ] || return 1
+    printf '%s\n' "${20}"
+)
+
+deb_execute_archive() {
+    [ "${2:-}" = clean ] || return 125
+    [ "$(deb_cleanup_launcher 2>/dev/null)" = "$deb_cleanup_start" ] || return 126
+    unlink "$1"
+}
 
 # Update the result reason on refusal. A busy manager invalidates the remaining archives.
 deb_revalidate_archive() {
-    local row=$1 encoded=$2 guard=$3 current fresh stamp
+    local row=$1 encoded=$2 guard=$3 mode=${4:-} current fresh stamp
     deb_settings_read
     deb_scan $deb_enabled || { note='Verification scan failed'; return 1; }
     path=$(printf '%b.' "$encoded"); path=${path%.}
@@ -810,9 +865,13 @@ deb_revalidate_archive() {
     if [ "$deb_operation" != Idle ] || [ "$activity_blocked" = 1 ]; then
         activity_blocked=1; note='Package or build activity active or unknown'
     elif [ "$deb_partial" != 0 ]; then note='Incomplete verification scan'
+    elif [ "$mode" = clean ] && [ "$(deb_cleanup_chain "${path%/*}")" != "${guard%%|*}" ]; then
+        note='Cache directory changed or is unsafe'
     elif [ "$(deb_stamp "$path")" != "$stamp" ]; then status=Skipped; note='Object changed or disappeared'
-    elif current=$(deb_archive_guard "$encoded"); then
-        if [ "${current%%|*}" != "${guard%%|*}" ]; then status=Skipped; note='Parent directory changed'
+    elif current=$(deb_archive_guard "$encoded" "$mode"); then
+        if [ "${current%%|*}" != "${guard%%|*}" ]; then
+            [ "$mode" = clean ] || status=Skipped
+            note='Parent directory changed'
         elif [ "$current" != "$guard" ]; then note='Scope, archive policy or package metadata changed'
         elif ! fresh=$(deb_lookup cache "$encoded"); then status=Skipped; note='Object no longer a candidate'
         elif [ "$(printf '%s\n' "$fresh" | cut -f9)" != review ]; then note='Detection now blocks the object'
@@ -820,6 +879,8 @@ deb_revalidate_archive() {
         else
             deb_activity
             if [ "$deb_operation" != Idle ]; then activity_blocked=1; note='Package or build activity active or unknown'
+            elif [ "$mode" = clean ] && [ "$(deb_cleanup_chain "${path%/*}")" != "${guard%%|*}" ]; then
+                note='Cache directory changed or is unsafe'
             elif [ "$(deb_stamp "$path")" != "$stamp" ]; then status=Skipped; note='Object changed during verification'
             else return 0; fi
         fi
@@ -829,24 +890,38 @@ deb_revalidate_archive() {
 }
 
 deb_apply_confirmed() (
-    local activity_blocked=0 deb_verifying=1 op verdict note guard row category encoded rest path status
+    local mode=${2:-} activity_blocked=0 stopped=0 deb_verifying=1 op verdict note guard row category encoded rest path status
+    if [ "$mode" = clean ]; then
+        trap 'exit 129' HUP
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
+    fi
     while IFS="$tab" read -r op verdict note guard row; do
         [ -n "$op" ] || continue
         category=${row%%"$tab"*}; rest=${row#*"$tab"}; encoded=${rest%%"$tab"*}
         status=Blocked
-        if [ "$op/$category/$verdict" = unlink-archive/cache/Ready ] && deb_revalidate_archive "$row" "$encoded" "$guard"; then
-            if deb_execute_archive "$path"; then status=Completed; note='Executor completed'
-            elif [ "$?" = 125 ]; then note='Real file cleanup is disabled'
-            else status=Failed; note='Executor failed'; fi
+        if [ "$stopped" = 1 ]; then note='Earlier operation blocked or failed'
+        elif [ "$op/$category/$verdict" = unlink-archive/cache/Ready ] && deb_revalidate_archive "$row" "$encoded" "$guard" "$mode"; then
+            if deb_execute_archive "$path" ${mode:+"$mode"}; then status=Completed; note='Executor completed'
+            else case "$?" in
+                125) note='Real file cleanup is disabled' ;;
+                126) note='The launching CLI exited' ;;
+                *) status=Failed; note='Executor failed' ;;
+            esac; fi
         fi
         printf '%s\t%s\t%s\t%s\n' "$status" "$op" "$encoded" "$note"
+        if [ "$mode" = clean ]; then case "$status" in Blocked|Failed) stopped=1 ;; esac; fi
     done <<PLAN
 $1
 PLAN
+    [ "$stopped" = 0 ]
 )
 
 deb_apply() {
-    deb_confirm "$1" && deb_apply_confirmed "$1"
+    local mode=${2:-}
+    deb_confirm "$1" "$mode" || return 1
+    if [ "$mode" = clean ]; then shh_with_operation_lock deb_apply_confirmed "$1" clean
+    else deb_apply_confirmed "$1"; fi
 }
 
 # fzf shell-quotes field placeholders. Use them only as printf arguments.
@@ -857,21 +932,23 @@ deb_objects() {
 }
 
 deb_select() {
-    local rows pick id pos=1 header plan
+    local mode=${1:-} rows pick id pos=1 header plan title='Preview cleanup' action=preview
+    if [ "$mode" = clean ]; then title='Clean KISS archives'; action=review; fi
     deb_selected=' '
     while :; do
         rows=$(deb_view rows select)
         if [ -z "$rows" ]; then
+            if [ "$mode" = clean ]; then echo 'No eligible candidates'; return; fi
             printf 'No selectable candidates.\n'
             deb_view summary
             return
         fi
-        header="$(deb_view selection)
-Tab: toggle   Enter: preview   Esc: cancel
+        header="$(deb_view selection "$mode")
+Tab: toggle   Enter: $action   Esc: cancel
     NAME                              SIZE  STATUS"
         if [ "$deb_partial" = 1 ]; then header="$header$deb_nl Partial scan. See --list for details."; fi
         pick=$(printf '%s\n' "$rows" | deb_objects --expect=tab --header="$header" \
-            --border-label=' Preview cleanup ' --bind="load:pos($pos)") || { deb_selected=' '; return 1; }
+            --border-label=" $title " --bind="load:pos($pos)") || { deb_selected=' '; return 1; }
         case "$pick" in
             "tab$deb_nl"*)
                 pick=${pick#*"$deb_nl"}; id=${pick%%"$tab"*}
@@ -883,7 +960,12 @@ Tab: toggle   Enter: preview   Esc: cancel
                 pos=$(printf '%s\n' "$rows" | awk -F '\t' -v id="$id" '$1==id {print NR; exit}')
                 ;;
             *)
-                plan=$(deb_plan) || return 1
+                plan=$(deb_plan "$mode") || return 1
+                if [ "$mode" = clean ]; then
+                    if [ -z "$plan" ]; then echo 'No eligible candidates'; return; fi
+                    deb_apply "$plan" clean
+                    return $?
+                fi
                 deb_preview "$plan" || return 1
                 echo 'No changes applied.'
                 return ;;
@@ -891,12 +973,45 @@ Tab: toggle   Enter: preview   Esc: cancel
     done
 }
 
+deb_clean() (
+    local deb_cleaning=1 deb_cleanup_uid deb_cleanup_start row category encoded rest
+    local deb_cleanup_root=${XDG_CACHE_HOME:-$HOME/.cache}/kiss/bin
+    [ "$distro" = kiss ] && command -v deb_cleanup_database >/dev/null && command -v deb_cleanup_unowned >/dev/null ||
+        error 'File cleanup requires the KISS adapter'
+    deb_cleanup_uid=$(id -u) && [ "$deb_cleanup_uid" != 0 ] || error 'File cleanup requires an unprivileged user'
+    [ -t 0 ] && [ -t 1 ] && [ -t 2 ] && command -v fzf >/dev/null ||
+        error 'Interactive terminal and fzf required for cleanup'
+    command -v flock >/dev/null || error 'File cleanup blocked: flock is unavailable'
+    command -v unlink >/dev/null || error 'File cleanup blocked: unlink is unavailable'
+    deb_cleanup_database >/dev/null || error 'File cleanup blocked: untrusted KISS_ROOT or installed package database'
+    local KISS_ROOT=''
+    deb_cleanup_start=$(deb_cleanup_launcher) && [ -n "$deb_cleanup_start" ] || error 'Cannot verify the launching CLI'
+    unset FZF_DEFAULT_OPTS FZF_DEFAULT_OPTS_FILE
+    deb_settings_read
+    deb_user_scan $deb_enabled || return $?
+    [ "$deb_partial" = 0 ] || error 'File cleanup blocked: incomplete scan'
+    case "$deb_checked" in *' cache '*)
+        [ "$deb_operation" = Idle ] || error 'File cleanup blocked: package or build activity active or unknown' ;;
+    esac
+    deb_records=$(printf '%s' "$deb_records" | awk -F '\t' '$1=="cache" && $8=="Not installed" && $9=="review"') || return 1
+    deb_records=$(while IFS="$tab" read -r category encoded rest; do
+        deb_archive_guard "$encoded" clean >/dev/null 2>&1 || continue
+        deb_cleanup_archive_contents "$encoded" 2>/dev/null || continue
+        printf '%s\t%s\t%s\n' "$category" "$encoded" "$rest"
+    done <<CANDIDATES
+$deb_records
+CANDIDATES
+    ) || return 1
+    deb_select clean
+)
+
 deb_lines() {
     line scan '' 'Scan system' '>'
     line review '' 'Review candidates' '>'
     line plan '' 'Preview cleanup' '>'
     line history '' 'Cleanup history' '>'
     line settings '' 'Settings' '>'
+    if [ "$distro" = kiss ]; then line clean '' 'Clean selected' '>'; fi
     line :back '' 'Back' ''
 }
 
@@ -988,7 +1103,7 @@ deb_history() {
 }
 
 deb_act() {
-    local plan
+    local plan reply
     case "$1" in
         scan)
             deb_user_scan $deb_enabled || return $?
@@ -999,6 +1114,11 @@ deb_act() {
                 loop 'Review candidates' 'Enter: open   Esc: back' deb_review_lines deb_review_act
             elif plan=$(deb_select); then deb_show 'Cleanup plan' "$plan"; fi ;;
         history) deb_show 'Cleanup history' "$(deb_history)" ;;
+        clean)
+            deb_clean || :
+            deb_scanned=0
+            printf 'Press Enter to return to Debloater. ' >&2
+            IFS= read -r reply || : ;;
         settings)
             load_module config
             loop settings 'Enter: change   Esc: back' deb_settings_lines deb_settings_act "$(config_banner settings)" ;;
@@ -1016,6 +1136,7 @@ deb_main() {
         --dry-run) if [ ! -t 0 ] || [ ! -t 1 ]; then echo 'No actions selected'; return; fi ;;
     esac
     if command -v deb_source_root >/dev/null; then deb_categories="$deb_categories$deb_nl"'sources|Source cache'; fi
+    if [ "${1:-}" = --clean ]; then deb_clean; return $?; fi
     deb_settings_read
     case "${1:-}" in
         --scan|--list|--build|--packages|--duplicates|--cache)

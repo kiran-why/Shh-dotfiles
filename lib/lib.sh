@@ -52,6 +52,61 @@ error() {
     exit 1
 }
 
+# Check the directory and the ancestors that control its name.
+shh_safe_directory() (
+    local path=$1 uid=$2 entry owner mode
+    case "$path/" in */../*|*/./*|*//*) return 1 ;; esac
+    case "$path" in /*) ;; *) return 1 ;; esac
+    while :; do
+        [ -d "$path" ] && [ ! -L "$path" ] || return 1
+        entry=$(stat -c '%u:%a' "$path") || return 1
+        owner=${entry%:*}; mode=${entry#*:}
+        if [ "$path" = "$1" ]; then
+            [ "$owner" = "$uid" ] && [ "$((0$mode & 022))" = 0 ] || return 1
+        else
+            case "$owner" in 0|"$uid") ;; *) return 1 ;; esac
+            if [ "$((0$mode & 022))" != 0 ]; then
+                [ "$owner" = 0 ] && [ "$((0$mode & 01000))" != 0 ] || return 1
+            fi
+        fi
+        [ "$path" != / ] || return 0
+        path=${path%/*}; path=${path:-/}
+    done
+)
+
+# Keep the lock in a waiting shell. Workers and their descendants get no lock fd.
+shh_with_operation_lock() (
+    local uid dir lock entry saved_umask
+    uid=$(id -u) && [ "$uid" != 0 ] || error 'Operation lock requires an unprivileged user'
+    command -v flock >/dev/null || error 'Operation blocked: flock is unavailable'
+    dir=$HOME
+    shh_safe_directory "$dir" "$uid" || error "Unsafe operation lock directory: $dir"
+    for entry in .local state shh; do
+        dir=$dir/$entry
+        if [ ! -d "$dir" ] && [ ! -L "$dir" ]; then
+            mkdir -m 700 "$dir" 2>/dev/null || [ -d "$dir" ] || error "Cannot create operation lock directory: $dir"
+        fi
+        shh_safe_directory "$dir" "$uid" || error "Unsafe operation lock directory: $dir"
+    done
+    lock=$dir/kiss-operation.lock
+    if [ -e "$lock" ] || [ -L "$lock" ]; then
+        [ -f "$lock" ] && [ ! -L "$lock" ] && [ "$(stat -c '%u:%a:%h' "$lock")" = "$uid:600:1" ] ||
+            error "Unsafe operation lock file: $lock"
+    fi
+    saved_umask=$(umask)
+    umask 077
+    exec 9>>"$lock" || error "Cannot open operation lock: $lock"
+    umask "$saved_umask"
+    flock -n 9 || error "Operation blocked: another Shhware operation holds the lock or flock failed: $lock"
+    [ -f "$lock" ] && [ ! -L "$lock" ] &&
+        [ "$(stat -Lc '%u:%a:%h:%d:%i' /proc/self/fd/9)" = "$uid:600:1:$(stat -c '%d:%i' "$lock")" ] ||
+        error "Operation lock changed: $lock"
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    (exec 9>&-; "$@")
+)
+
 # █    ▀█▀ ▄▀▀▀ ▀▀█▀▀ ▄▀▀▀ 
 # █     █   ▀▀▄   █    ▀▀▄ 
 # ▀▀▀▀ ▀▀▀ ▀▀▀    ▀   ▀▀▀  

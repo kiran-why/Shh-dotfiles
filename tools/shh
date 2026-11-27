@@ -52,7 +52,10 @@ usage() {
                 '  --duplicates  Inspect duplicate executables.' \
                 '  --cache       Inspect package caches.' \
                 '  --history     Read cleanup history.' \
-                '  --check       Select candidates in a terminal and preview the plan.'
+                '  --check       Select candidates in a terminal for a read-only preview.' \
+                '  --clean       On KISS, permanently delete selected cache archives of uninstalled packages.' \
+                '                Review the paths and type DELETE. Finish standalone KISS operations first.' \
+                '                Direct KISS can start after the last check. Only Shhware shares the lock.'
             example='shh debloater --check' ;;
         doctor) echo 'usage: shh doctor OPTION'
             printf '%s\n' 'Choose one diagnostic mode.' \
@@ -97,7 +100,7 @@ if [ "${1:-}" = debloater ]; then
     export PATH LC_ALL=C
     unset CDPATH
     case "$#:${2:-}" in
-        1:|2:--list|2:--build|2:--scan|2:--packages|2:--duplicates|2:--cache|2:--history|2:--dry-run|2:--check) ;;
+        1:|2:--list|2:--build|2:--scan|2:--packages|2:--duplicates|2:--cache|2:--history|2:--dry-run|2:--check|2:--clean) ;;
         *) usage debloater >&2; exit 2 ;;
     esac
 fi
@@ -299,7 +302,9 @@ case "${1:-}" in
                     load_module components
                     config ;;
     update)         case "$#:${2:-}" in
-                        1:) load_module update; update ;;
+                        1:) load_module update
+                            if [ "$distro" = kiss ]; then shh_with_operation_lock update
+                            else update; fi ;;
                         2:--check|2:--dry-run) load_module update; load_module components; preview "$@" ;;
                         *) usage update >&2; exit 2 ;;
                     esac ;;
@@ -313,7 +318,7 @@ case "${1:-}" in
                     [ ! -f "$distro_file" ] || . "$distro_file"
                     # API 1 modules also serve older linked entry points.
                     [ "${2:-}" != --check ] || set -- debloater --dry-run
-                    case "${2:-}" in ''|--dry-run) load_module tui ;;
+                    case "${2:-}" in ''|--dry-run|--clean) load_module tui ;;
                         --scan|--list|--build|--packages|--duplicates|--cache)
                             if [ -t 0 ] && [ -t 1 ] && [ -t 2 ] && [ "${TERM:-dumb}" != dumb ]; then load_module tui; fi ;;
                     esac

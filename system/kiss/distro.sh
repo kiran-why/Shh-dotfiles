@@ -553,11 +553,73 @@ distro_undo() {
 deb_package_class=Leaf
 deb_base_packages='coreutils mdevd sudo opendoas efibootmgr dosfstools util-linux b3sum curl tar xz gzip patch sed grep awk samurai cmake meson pkgconf clang baseinit baselayout busybox bzip2 e2fsprogs gcc git grub kiss make musl runit binutils'
 deb_package_reason='Leaf package; installation reason unknown'
-deb_kiss_db() { printf '%s/%s' "${KISS_ROOT:-}" "${pkg_db:-var/db/kiss/installed}"; }
+deb_kiss_db() {
+    if [ "${deb_cleaning:-0}" = 1 ]; then deb_cleanup_database
+    else printf '%s/%s' "${KISS_ROOT:-}" "${pkg_db:-var/db/kiss/installed}"; fi
+}
+
+# KISS shares its binary cache across roots, so only the host database can authorize cleanup.
+deb_cleanup_database() {
+    local db=/var/db/kiss/installed
+    case "${KISS_ROOT:-}" in *[!/]*) return 1 ;; esac
+    [ "${pkg_db:-var/db/kiss/installed}" = var/db/kiss/installed ] || return 1
+    shh_safe_directory "$db" 0 || return 1
+    printf '%s\n' "$db"
+}
+
+# Require the installed metadata entries in every manifest before trusting an absent owner.
+deb_cleanup_unowned() (
+    local path=$1 pkg=$2 db owner dir metadata manifest bytes matches entry parent
+    db=$(deb_cleanup_database) || return 1
+    owner=$(stat -c %u "$db") || return 1
+    [ ! -e "$db/$pkg" ] && [ ! -L "$db/$pkg" ] || return 1
+    set --
+    for dir in "$db"/.[!.]* "$db"/..?*; do
+        [ ! -e "$dir" ] && [ ! -L "$dir" ] || return 1
+    done
+    for dir in "$db"/*; do
+        manifest=$dir/manifest
+        deb_pkg_name "${dir##*/}" && [ -d "$dir" ] && [ ! -L "$dir" ] &&
+            [ -r "$dir" ] && [ -x "$dir" ] && [ -f "$dir/version" ] && [ ! -L "$dir/version" ] &&
+            [ -s "$dir/version" ] && [ -r "$dir/version" ] &&
+            [ -f "$manifest" ] && [ ! -L "$manifest" ] && [ -r "$manifest" ] && [ -s "$manifest" ] || return 1
+        set -- "$@" "$manifest"
+    done
+    metadata=$(stat -c '%u %a %s' "$db"/* "$db"/*/version "$@") || return 1
+    bytes=$(printf '%s\n' "$metadata" | awk -v owner="$owner" -v n="$#" '
+        NF!=3 || $1!=owner || $2 !~ /^[0-7]*[0-7][0145][0145]$/ {exit 1}
+        NR>2*n {size+=$3} END {if (NR!=3*n) exit 1; printf "%.0f",size}') || return 1
+    # Count bytes including newlines so a truncated final record cannot authorize deletion.
+    matches=$(LC_ALL=C DEB_ARCHIVE="$path" awk -v count="$#" -v bytes="$bytes" -v db="$db/" '
+        BEGIN {name=ENVIRON["DEB_ARCHIVE"]; sub(/^.*\//,"",name)}
+        function complete() {return self && version && directory && database}
+        FNR==1 {
+            if (++files>1 && !complete()) exit 1
+            self=version=directory=database=0
+            dir=FILENAME; sub(/manifest$/, "", dir)
+        }
+        {read_bytes+=length($0)+1}
+        $0 !~ /^\// || /[[:cntrl:]\\]/ || /\/\// || /\/\.\.?(\/|$)/ {exit 1}
+        $0==ENVIRON["DEB_ARCHIVE"] || $0==ENVIRON["DEB_ARCHIVE"] "/" {exit 1}
+        {base=$0; sub(/^.*\//,"",base); if (base==name) print}
+        $0==FILENAME {self=1}
+        $0==dir "version" {version=1}
+        $0==dir {directory=1}
+        $0==db {database=1}
+        END {if (files!=count || !complete() || read_bytes!=bytes) exit 1}' "$@") || return 1
+    # A manifest can name the same directory through a different ancestor.
+    while IFS= read -r entry; do
+        [ -n "$entry" ] || continue
+        parent=${entry%/*}
+        [ -x "${parent:-/}" ] && [ ! "$entry" -ef "$path" ] || return 1
+    done <<MATCHES
+$matches
+MATCHES
+)
 
 deb_installed_packages() {
     local db dir
-    db=$(deb_kiss_db)
+    db=$(deb_kiss_db) || return 1
     [ -r "$db" ] && [ -x "$db" ] || return 1
     for dir in "$db"/*; do
         [ -d "$dir" ] || continue
