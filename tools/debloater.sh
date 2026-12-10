@@ -764,7 +764,7 @@ deb_plan() (
         gate=$(printf '%s\n' "$row" | cut -f9)
         [ -n "$gate" ] || return 1
         verdict=Blocked; note='Manual review only'; guard=-
-        case "$category" in packages) op=remove-package ;; cache) op=unlink-archive ;; *) op=review ;; esac
+        case "$category" in packages) op=remove-package ;; cache) op=quarantine-archive ;; *) op=review ;; esac
         if [ "$gate" != review ]; then note="Detection gate: $gate"
         elif ! fresh=$(deb_lookup "$category" "$encoded") || ! deb_matches "$row" "$fresh"; then
             note='changed since scan or unavailable'
@@ -823,14 +823,27 @@ deb_confirm() {
     local mode=${2:-} answer expected=y
     [ -n "$1" ] || return 1
     [ -t 0 ] && [ -t 2 ] || { echo 'Interactive terminal required for confirmation' >&2; return 1; }
+    case "$mode" in
+        restore|purge)
+            printf '%s\n' "$1" | awk -F '\t' '{printf "%s  %s bytes  %s\n",$4,$5,$6}' >&2
+            if [ "$mode" = restore ]; then
+                printf '%s\n' 'Finish standalone KISS operations first. Only Shhware shares the operation lock.' >&2
+                expected=RESTORE
+            else
+                printf '%s\n' 'Purge permanently deletes the listed quarantine payloads.' >&2
+                expected=PURGE
+            fi
+            printf 'Type %s to confirm: ' "$expected" >&2
+            IFS= read -r answer && [ "$answer" = "$expected" ]
+            return ;;
+    esac
     deb_preview "$1" "$mode" >&2 || return 1
     if [ "$mode" = clean ]; then
-        if printf '%s\n' "$1" | awk -F '\t' '$1!="unlink-archive" || $2!="Ready" || $5!="cache" || $12!="Not installed" {exit 1}'; then
+        if printf '%s\n' "$1" | awk -F '\t' '$1!="quarantine-archive" || $2!="Ready" || $5!="cache" || $12!="Not installed" {exit 1}'; then
             printf '%s\n' 'Stop all standalone KISS operations before continuing. They can start after the last check and do not share the Shhware lock.' \
-                'The path check and deletion are separate. Deletion cannot be undone.' \
-                'These archives may be needed for offline installation.' >&2
-            printf 'Type DELETE to remove the listed archives: ' >&2
-            expected=DELETE
+                'Quarantine keeps the file data on the same mount. These archives may be needed for offline installation.' >&2
+            printf 'Type QUARANTINE to move the listed archives: ' >&2
+            expected=QUARANTINE
         else
             echo 'Cleanup blocked: selection changed or cannot be verified' >&2
             return 1
@@ -851,8 +864,7 @@ deb_cleanup_launcher() (
 
 deb_execute_archive() {
     [ "${2:-}" = clean ] || return 125
-    [ "$(deb_cleanup_launcher 2>/dev/null)" = "$deb_cleanup_start" ] || return 126
-    unlink "$1"
+    deb_quarantine_move "$1" "$3" "$4"
 }
 
 # Update the result reason on refusal. A busy manager invalidates the remaining archives.
@@ -891,18 +903,30 @@ deb_revalidate_archive() {
 
 deb_apply_confirmed() (
     local mode=${2:-} activity_blocked=0 stopped=0 deb_verifying=1 op verdict note guard row category encoded rest path status
-    if [ "$mode" = clean ]; then
+    if [ -n "$mode" ]; then
         trap 'exit 129' HUP
         trap 'exit 130' INT
         trap 'exit 143' TERM
+        umask 077
     fi
+    case "$mode" in restore|purge) deb_quarantine_directory "$deb_quarantine_root" || return 1 ;; esac
     while IFS="$tab" read -r op verdict note guard row; do
         [ -n "$op" ] || continue
         category=${row%%"$tab"*}; rest=${row#*"$tab"}; encoded=${rest%%"$tab"*}
+        case "$op" in restore|purge) encoded=$guard ;; esac
         status=Blocked
         if [ "$stopped" = 1 ]; then note='Earlier operation blocked or failed'
-        elif [ "$op/$category/$verdict" = unlink-archive/cache/Ready ] && deb_revalidate_archive "$row" "$encoded" "$guard" "$mode"; then
-            if deb_execute_archive "$path" ${mode:+"$mode"}; then status=Completed; note='Executor completed'
+        elif [ "$op" = "$mode" ] && [ "$verdict" = Ready ] &&
+            { [ "$mode" = restore ] || [ "$mode" = purge ]; }; then
+            if ! deb_quarantine_plan_item "$op" "$guard" || [ "$q_plan" != "$op$tab$verdict$tab$note$tab$guard$tab$row" ]; then
+                note='Selection changed or is unsafe'
+            elif deb_quarantine_execute "$op"; then status=Completed; note=$q_state
+            else status=Failed; note='Quarantine operation failed. Check the status before retrying.'; fi
+        elif { [ "$mode" = clean ] || [ -z "$mode" ]; } &&
+            [ "$op/$category/$verdict" = quarantine-archive/cache/Ready ] &&
+            deb_revalidate_archive "$row" "$encoded" "$guard" "$mode"; then
+            if deb_execute_archive "$path" "$mode" "${guard%%|*}" "$(printf '%s\n' "$row" | cut -f7)"; then
+                status=Completed; note='Executor completed'
             else case "$?" in
                 125) note='Real file cleanup is disabled' ;;
                 126) note='The launching CLI exited' ;;
@@ -910,7 +934,7 @@ deb_apply_confirmed() (
             esac; fi
         fi
         printf '%s\t%s\t%s\t%s\n' "$status" "$op" "$encoded" "$note"
-        if [ "$mode" = clean ]; then case "$status" in Blocked|Failed) stopped=1 ;; esac; fi
+        if [ -n "$mode" ]; then case "$status" in Blocked|Failed) stopped=1 ;; esac; fi
     done <<PLAN
 $1
 PLAN
@@ -920,8 +944,10 @@ PLAN
 deb_apply() {
     local mode=${2:-}
     deb_confirm "$1" "$mode" || return 1
-    if [ "$mode" = clean ]; then shh_with_operation_lock deb_apply_confirmed "$1" clean
-    else deb_apply_confirmed "$1"; fi
+    case "$mode" in
+        clean|restore|purge) shh_with_operation_lock --worker deb_apply_confirmed "$1" "$mode" ;;
+        *) deb_apply_confirmed "$1" ;;
+    esac
 }
 
 # fzf shell-quotes field placeholders. Use them only as printf arguments.
@@ -933,7 +959,7 @@ deb_objects() {
 
 deb_select() {
     local mode=${1:-} rows pick id pos=1 header plan title='Preview cleanup' action=preview
-    if [ "$mode" = clean ]; then title='Clean KISS archives'; action=review; fi
+    if [ "$mode" = clean ]; then title='Move KISS archives to quarantine'; action=review; fi
     deb_selected=' '
     while :; do
         rows=$(deb_view rows select)
@@ -983,6 +1009,7 @@ deb_clean() (
         error 'Interactive terminal and fzf required for cleanup'
     command -v flock >/dev/null || error 'File cleanup blocked: flock is unavailable'
     command -v unlink >/dev/null || error 'File cleanup blocked: unlink is unavailable'
+    command -v ln >/dev/null || error 'File cleanup blocked: ln is unavailable'
     deb_cleanup_database >/dev/null || error 'File cleanup blocked: untrusted KISS_ROOT or installed package database'
     local KISS_ROOT=''
     deb_cleanup_start=$(deb_cleanup_launcher) && [ -n "$deb_cleanup_start" ] || error 'Cannot verify the launching CLI'
@@ -1011,7 +1038,8 @@ deb_lines() {
     line plan '' 'Preview cleanup' '>'
     line history '' 'Cleanup history' '>'
     line settings '' 'Settings' '>'
-    if [ "$distro" = kiss ]; then line clean '' 'Clean selected' '>'; fi
+    if [ "$distro" = kiss ]; then line clean '' 'Move to quarantine' '>'; fi
+    line quarantine '' 'Quarantine' '>'
     line :back '' 'Back' ''
 }
 
@@ -1095,12 +1123,372 @@ CATEGORIES
         *) deb_location=downloads; deb_large_root=$HOME/Downloads ;; esac
 }
 
-deb_history() {
-    local log=$HOME/.local/state/shh/debloater/history entry
-    if [ ! -e "$log" ] && [ ! -L "$log" ]; then echo 'No cleanup history'; return; fi
-    [ -f "$log" ] && [ ! -L "$log" ] && [ -r "$log" ] || { echo 'Cleanup history unavailable'; return 1; }
-    while IFS= read -r entry || [ -n "$entry" ]; do deb_escape "$entry"; printf '\n'; done <"$log"
+deb_quarantine_id() {
+    case "$1" in
+        *[!a-zA-Z0-9.]*|q.*.*) return 1 ;;
+        q.??????????) return 0 ;;
+        *) return 1 ;;
+    esac
 }
+
+deb_quarantine_exists() { [ -e "$1" ] || [ -L "$1" ]; }
+
+deb_quarantine_now() { date -u '+%Y-%m-%dT%H:%M:%SZ'; }
+
+deb_quarantine_stat() {
+    LC_ALL=C TZ=UTC0 stat -c "%d:%i:%f:%u:%g:%s|%y${tab}%h${tab}%z" "$1" 2>/dev/null
+}
+
+deb_quarantine_directory() {
+    shh_safe_directory "$1" "$deb_cleanup_uid" &&
+        [ "$(stat -c %a "$1")" = 700 ] && [ -r "$1" ] && [ -x "$1" ]
+}
+
+deb_quarantine_prepare() {
+    local parent=${deb_quarantine_root%/*}
+    if ! deb_quarantine_exists "$parent"; then mkdir -m 700 "$parent" || return 1; fi
+    shh_safe_directory "$parent" "$deb_cleanup_uid" || return 1
+    if ! deb_quarantine_exists "$deb_quarantine_root"; then mkdir -m 700 "$deb_quarantine_root" || return 1; fi
+    deb_quarantine_directory "$deb_quarantine_root"
+}
+
+# Publish the intent before any change to the archive names.
+deb_quarantine_write() {
+    local next=$1 tmp record
+    [ "$(deb_archive_chain "$q_entry")" = "$q_entry_chain" ] || return 1
+    record=$(printf '1\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s' \
+        "$next" "$q_path" "$q_sig" "$q_chain" "$q_started" "$q_moved" "$q_action" "$q_ctime") || return 1
+    deb_quarantine_validate_record "$record" || return 1
+    tmp=$(mktemp "$q_entry/.meta.XXXXXX") || return 1
+    if printf '%s\n' "$record" >"$tmp" &&
+        [ "$(deb_archive_chain "$q_entry")" = "$q_entry_chain" ] && mv -fT "$tmp" "$q_entry/meta"; then
+        q_state=$next
+    else
+        if [ "$(deb_archive_chain "$q_entry")" = "$q_entry_chain" ]; then unlink "$tmp" 2>/dev/null || :; fi
+        return 1
+    fi
+}
+
+deb_quarantine_move() (
+    local q_entry q_path=$1 q_chain=$2 stamp=$3 observed linked
+    local q_sig q_ctime q_started q_moved=- q_action=- q_state q_entry_chain
+    umask 077
+    [ "$(deb_cleanup_launcher 2>/dev/null)" = "$deb_cleanup_start" ] || return 126
+    deb_quarantine_prepare || { echo 'Unsafe or unavailable quarantine directory' >&2; return 1; }
+    if [ "$(stat -c %d "$q_path")" != "$(stat -c %d "$deb_quarantine_root")" ]; then
+        echo 'Quarantine requires the archive and storage to be on the same mount' >&2
+        return 1
+    fi
+    observed=$(deb_quarantine_stat "$q_path") || return 1
+    q_sig=${observed%%"$tab"*}; q_ctime=${observed##*"$tab"}
+    case "$q_sig" in *:*:8???:"$deb_cleanup_uid":*) ;; *) return 1 ;; esac
+    [ "$observed" = "$q_sig${tab}1$tab$q_ctime" ] || return 1
+    q_started=$(deb_quarantine_now) || return 1
+    q_entry=$(mktemp -d "$deb_quarantine_root/q.XXXXXXXXXX") || return 1
+    q_entry_chain=$(deb_archive_chain "$q_entry") || return 1
+    deb_quarantine_id "${q_entry##*/}" && deb_quarantine_write moving || return 1
+
+    [ "$(deb_cleanup_chain "${q_path%/*}")" = "$q_chain" ] &&
+        [ "$(deb_stamp "$q_path")" = "$stamp" ] &&
+        [ "$(deb_quarantine_stat "$q_path")" = "$observed" ] &&
+        [ "$(deb_archive_chain "$q_entry")" = "$q_entry_chain" ] &&
+        [ "$(deb_cleanup_launcher 2>/dev/null)" = "$deb_cleanup_start" ] || return 1
+    ln -T "$q_path" "$q_entry/payload" || return 1
+    linked=$(deb_quarantine_stat "$q_entry/payload") || return 1
+    # Creating a link changes ctime and increases nlink. Compare everything else.
+    [ "$linked" = "$q_sig${tab}2$tab${linked##*"$tab"}" ] &&
+        [ "$(deb_quarantine_stat "$q_path")" = "$linked" ] &&
+        [ "$(deb_cleanup_chain "${q_path%/*}")" = "$q_chain" ] &&
+        [ "$(deb_archive_chain "$q_entry")" = "$q_entry_chain" ] &&
+        [ "$(deb_cleanup_launcher 2>/dev/null)" = "$deb_cleanup_start" ] || return 1
+    unlink "$q_path" || return 1
+    observed=$(deb_quarantine_stat "$q_entry/payload") || return 1
+    q_ctime=${observed##*"$tab"}
+    [ "$observed" = "$q_sig${tab}1$tab$q_ctime" ] || return 1
+    q_moved=$(deb_quarantine_now) && deb_quarantine_write quarantined
+)
+
+# Apply the same grammar before publishing and before using a record.
+deb_quarantine_validate_record() {
+    [ "${#1}" -lt 16384 ] || return 1
+    printf '%s\n' "$1" | LC_ALL=C awk -F '\t' -v uid="$deb_cleanup_uid" '
+        function utc(s) {return s ~ /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$/}
+        function stamp(s) {return s ~ /^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,9})? \+0000$/}
+        NR==1 && NF==9 && $1=="1" {
+            for (i=1;i<=NF;i++) if (!$i || $i ~ /[^ -~]/) exit 1
+            if ($3 !~ "^/([^/]+/)*kiss/bin/[^/]+$" || $3 ~ /\/\.\.?($|\/)/ || index($3,"\\")) exit 1
+            name=$3; sub(/^.*\//,"",name)
+            if (name !~ /^[a-zA-Z0-9_.+][a-zA-Z0-9_.+-]*@[a-zA-Z0-9_:~.+][a-zA-Z0-9_:~.+-]*\.tar\.(gz|bz2|xz|lzma|zst|lz)$/) exit 1
+            if (split($4,s,/[|]/)!=2 || split(s[1],f,":")!=6 || !stamp(s[2])) exit 1
+            for (i=1;i<=6;i++) if (i!=3 && f[i] !~ /^[0-9]+$/) exit 1
+            if (f[3] !~ /^8[0-9a-f]{3}$/ || f[4]!=uid || !utc($6)) exit 1
+            if ($5 !~ /^(\/[0-9]+:[0-9]+:4[0-9a-f]{3}:[0-9]+:[0-9]+)+$/) exit 1
+            if ($2=="moving") valid=($7=="-" && $8=="-" && stamp($9))
+            if ($2=="cancelled") valid=($7=="-" && $8=="-" && $9=="-")
+            if ($2=="quarantined") valid=(utc($7) && $8=="-" && stamp($9))
+            if ($2=="restoring" || $2=="purging") valid=(utc($7) && utc($8) && stamp($9))
+            if ($2=="restored" || $2=="purged") valid=(utc($7) && utc($8) && $9=="-")
+        }
+        END {if (NR!=1 || !valid) exit 1}
+    '
+}
+
+deb_quarantine_load() {
+    local details bytes
+    deb_quarantine_id "$1" || return 1
+    q_entry=$deb_quarantine_root/$1
+    deb_quarantine_directory "$q_entry" || return 1
+    [ -f "$q_entry/meta" ] && [ ! -L "$q_entry/meta" ] || return 1
+    details=$(stat -c '%u:%a:%h:%s' "$q_entry/meta") || return 1
+    bytes=${details##*:}
+    [ "$details" = "$deb_cleanup_uid:600:1:$bytes" ] &&
+        [ "$bytes" -gt 0 ] && [ "$bytes" -le 16384 ] || return 1
+    q_record=$(cat "$q_entry/meta") || return 1
+    [ "$(( ${#q_record} + 1 ))" -eq "$bytes" ] && deb_quarantine_validate_record "$q_record" || return 1
+    IFS="$tab" read -r q_version q_state q_path q_sig q_chain q_started q_moved q_action q_ctime <<RECORD
+$q_record
+RECORD
+    q_size=${q_sig%%|*}; q_size=${q_size##*:}
+}
+
+# The stored ctime is valid while the object has not been linked or unlinked.
+deb_quarantine_inspect() {
+    local one="$q_sig${tab}1$tab" two="$q_sig${tab}2$tab"
+    q_condition=attention; q_payload=-; q_original=-
+    if deb_quarantine_exists "$q_entry/payload"; then
+        q_payload=$(deb_quarantine_stat "$q_entry/payload") || return 0
+    fi
+    case "$q_state" in
+        moving|restoring)
+            shh_safe_directory "${q_path%/*}" "$deb_cleanup_uid" && [ -x "${q_path%/*}" ] &&
+                [ "$(deb_archive_chain "${q_path%/*}")" = "$q_chain" ] || return 0
+            if deb_quarantine_exists "$q_path"; then
+                q_original=$(deb_quarantine_stat "$q_path") || return 0
+            fi ;;
+    esac
+    case "$q_state:$q_payload" in
+        moving:-)
+            if [ "$q_original" = "$one$q_ctime" ]; then q_condition=move_aborted; fi ;;
+        moving:"$one"*)
+            if [ "$q_original" = - ]; then q_condition=move_done; fi ;;
+        moving:"$two"*|restoring:"$two"*)
+            if [ "$q_original" = "$q_payload" ]; then q_condition=pair; fi ;;
+        quarantined:"$one$q_ctime") q_condition=live ;;
+        restoring:"$one$q_ctime")
+            case "$q_original" in "$one"*|"$two"*) ;; *) q_condition=restore_wait ;; esac ;;
+        restoring:-)
+            case "$q_original" in "$one"*) q_condition=restore_done ;; esac ;;
+        purging:"$one$q_ctime") q_condition=purge_wait ;;
+        purging:-) q_condition=purge_done ;;
+        restored:-|purged:-|cancelled:-) q_condition=terminal ;;
+    esac
+}
+
+deb_quarantine_allowed() {
+    case "$1:$q_condition" in
+        restore:live|restore:move_done|restore:restore_wait|restore:purge_wait|restore:pair|\
+        restore:restore_done|restore:move_aborted|purge:live|purge:move_done|purge:purge_wait|purge:purge_done) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+deb_quarantine_rows() (
+    local entry id state size
+    deb_quarantine_directory "$deb_quarantine_root" || { echo 'Unsafe quarantine directory' >&2; return 1; }
+    for entry in "$deb_quarantine_root"/*; do
+        deb_quarantine_exists "$entry" || continue
+        id=${entry##*/}
+        if ! deb_quarantine_load "$id"; then
+            case "$1" in history|list) printf '%s\tNeeds attention\t-\t-\t-\t-\t-\n' "$(deb_escape "$id")" ;; esac
+            continue
+        fi
+        deb_quarantine_inspect
+        case "$1" in restore|purge) deb_quarantine_allowed "$1" || continue ;; esac
+        size=-
+        case "$q_payload" in "$q_sig$tab"*) size=$q_size ;; esac
+        case "$q_condition" in
+            live) state=Quarantined ;;
+            move_done) state='Quarantined (pending record)' ;;
+            move_aborted) state='Cancelled (pending record)' ;;
+            pair) state='Interrupted (two names)' ;;
+            restore_wait) state='Restore pending' ;;
+            restore_done) state='Restored (pending record)' ;;
+            purge_wait) state='Purge pending' ;;
+            purge_done) state='Purged (pending record)' ;;
+            terminal)
+                [ "$1" = history ] || continue
+                case "$q_state" in restored) state=Restored ;; purged) state=Purged ;; cancelled) state=Cancelled ;; esac ;;
+            *) state='Needs attention' ;;
+        esac
+        [ "$1" != history ] || size=$q_size
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$state" "$size" "$q_started" "$q_moved" "$q_action" "$q_path"
+    done
+)
+
+deb_quarantine_list() {
+    local deb_cleanup_uid rows='' view=${1:-list}
+    deb_cleanup_uid=$(id -u) || return 1
+    if deb_quarantine_exists "$deb_quarantine_root"; then
+        rows=$(shh_with_operation_lock --shared deb_quarantine_rows "$view") || return 1
+    fi
+    if [ "$view" != list ]; then [ -z "$rows" ] || printf '%s\n' "$rows"; return; fi
+    printf 'ID\tStatus\tBytes\tStarted (UTC)\tQuarantined (UTC)\tAction (UTC)\tOriginal path\n'
+    [ -z "$rows" ] || printf '%s\n' "$rows"
+    printf '%s\n' "$rows" | awk -F '\t' '
+        $3 ~ /^[0-9]+$/ {count++; bytes+=$3}
+        $2=="Needs attention" {incomplete=1}
+        END {printf "Quarantine: %d object(s), %.0f logical bytes%s\n",count,bytes,incomplete?" (incomplete)":""}'
+}
+
+deb_history() {
+    local deb_cleanup_uid rows='' log=${deb_quarantine_root%/*}/history entry
+    deb_cleanup_uid=$(id -u) || return 1
+    if deb_quarantine_exists "$deb_quarantine_root"; then
+        rows=$(shh_with_operation_lock --shared deb_quarantine_rows history) || return 1
+    fi
+    if [ -n "$rows" ]; then
+        printf 'ID\tStatus\tOriginal bytes\tStarted (UTC)\tQuarantined (UTC)\tAction (UTC)\tOriginal path\n%s\n' "$rows"
+    fi
+    if deb_quarantine_exists "$log"; then
+        shh_safe_directory "${log%/*}" "$deb_cleanup_uid" &&
+            [ -f "$log" ] && [ ! -L "$log" ] &&
+            [ "$(stat -c '%u:%h' "$log")" = "$deb_cleanup_uid:1" ] && [ -r "$log" ] ||
+            { echo 'Cleanup history unavailable' >&2; return 1; }
+        while IFS= read -r entry || [ -n "$entry" ]; do deb_escape "$entry"; printf '\n'; done <"$log"
+    elif [ -z "$rows" ]; then echo 'No cleanup history'; fi
+}
+
+deb_quarantine_target() {
+    [ "${q_path%/*}" = "$deb_cleanup_root" ] &&
+        [ "$(deb_cleanup_chain "$deb_cleanup_root")" = "$q_chain" ] &&
+        deb_archive_id "$q_path" >/dev/null ||
+        { echo 'Unsafe or changed original cache directory or archive name' >&2; return 1; }
+    if [ "$q_condition" != pair ] && deb_quarantine_exists "$q_path"; then
+        echo 'Original path is occupied' >&2
+        return 1
+    fi
+}
+
+deb_quarantine_plan_item() {
+    local operation=$1 id=$2
+    if ! deb_quarantine_load "$id"; then
+        printf '%s: quarantine ID unavailable or invalid\n' "$id" >&2
+        return 1
+    fi
+    deb_quarantine_inspect
+    if ! deb_quarantine_allowed "$operation"; then
+        if [ "$q_condition" = attention ]; then printf '%s: Needs attention\n' "$id" >&2
+        else printf '%s: operation is unavailable for this quarantine entry\n' "$id" >&2; fi
+        return 1
+    fi
+    case "$operation:$q_condition" in
+        restore:live|restore:move_done|restore:restore_wait|restore:purge_wait|restore:pair)
+            deb_quarantine_target || return 1 ;;
+    esac
+    q_entry_chain=$(deb_archive_chain "$q_entry") || return 1
+    q_plan="$operation${tab}Ready${tab}Quarantine entry$tab$id$tab$q_size$tab$q_path$tab$q_condition$tab$q_entry_chain$tab$(deb_escape "$q_payload")$tab$q_record"
+}
+
+deb_quarantine_plan() (
+    local operation=$1 id
+    shift
+    deb_quarantine_directory "$deb_quarantine_root" || return 1
+    for id do
+        deb_quarantine_plan_item "$operation" "$id" || return 1
+        printf '%s\n' "$q_plan"
+    done
+)
+
+deb_quarantine_execute() {
+    local operation=$1 now linked observed
+    now=$(deb_quarantine_now) || return 1
+    case "$q_condition" in
+        move_aborted) q_ctime=-; deb_quarantine_write cancelled; return ;;
+        restore_done) q_ctime=-; deb_quarantine_write restored; return ;;
+        purge_done) q_ctime=-; deb_quarantine_write purged; return ;;
+        move_done|pair) [ "$q_moved" != - ] || q_moved=$q_started ;;
+    esac
+    q_action=$now
+    q_ctime=${q_payload##*"$tab"}
+    if [ "$operation" = restore ]; then
+        local deb_managed_roots="$deb_cleanup_root$deb_nl$(deb_work_root)$deb_nl$(deb_source_root)" deb_operation deb_process_table
+        deb_activity
+        [ "$deb_operation" = Idle ] || { echo 'Package or build activity active or unknown' >&2; return 1; }
+        deb_quarantine_target && deb_quarantine_write restoring || return 1
+        if [ "$q_condition" != pair ]; then
+            [ "$(deb_quarantine_stat "$q_entry/payload")" = "$q_payload" ] &&
+                [ "$(deb_cleanup_chain "$deb_cleanup_root")" = "$q_chain" ] &&
+                [ "$(deb_archive_chain "$q_entry")" = "$q_entry_chain" ] &&
+                [ "$(deb_cleanup_launcher 2>/dev/null)" = "$deb_cleanup_start" ] || return 1
+            ln -T "$q_entry/payload" "$q_path" || return 1
+        fi
+        linked=$(deb_quarantine_stat "$q_entry/payload") || return 1
+        [ "$linked" = "$q_sig${tab}2$tab${linked##*"$tab"}" ] &&
+            [ "$(deb_quarantine_stat "$q_path")" = "$linked" ] &&
+            [ "$(deb_cleanup_chain "$deb_cleanup_root")" = "$q_chain" ] &&
+            [ "$(deb_archive_chain "$q_entry")" = "$q_entry_chain" ] &&
+            [ "$(deb_cleanup_launcher 2>/dev/null)" = "$deb_cleanup_start" ] || return 1
+        unlink "$q_entry/payload" || return 1
+        observed=$(deb_quarantine_stat "$q_path") || return 1
+        [ "$observed" = "$q_sig${tab}1$tab${observed##*"$tab"}" ] || return 1
+        q_ctime=-; q_action=$(deb_quarantine_now) && deb_quarantine_write restored
+    else
+        deb_quarantine_write purging &&
+            [ "$(deb_quarantine_stat "$q_entry/payload")" = "$q_payload" ] &&
+            [ "$(deb_archive_chain "$q_entry")" = "$q_entry_chain" ] &&
+            [ "$(deb_cleanup_launcher 2>/dev/null)" = "$deb_cleanup_start" ] &&
+            unlink "$q_entry/payload" || return 1
+        q_ctime=-; q_action=$(deb_quarantine_now) && deb_quarantine_write purged
+    fi
+}
+
+deb_quarantine_request() (
+    local operation=$1 id seen=' ' plan deb_cleanup_uid deb_cleanup_start
+    local deb_cleanup_root=${XDG_CACHE_HOME:-$HOME/.cache}/kiss/bin
+    shift
+    [ "$#" -gt 0 ] || return 2
+    for id do
+        deb_quarantine_id "$id" || { echo 'Invalid quarantine ID' >&2; return 2; }
+        case "$seen" in *" $id "*) echo 'Duplicate quarantine ID' >&2; return 2 ;; esac
+        seen="$seen$id "
+    done
+    deb_cleanup_uid=$(id -u) && [ "$deb_cleanup_uid" != 0 ] || error 'Quarantine requires an unprivileged user'
+    [ -t 0 ] && [ -t 2 ] || error 'Interactive terminal required for confirmation'
+    if [ "$operation" = restore ]; then
+        [ "$distro" = kiss ] && command -v deb_archive_id >/dev/null || error 'Restore requires the KISS adapter'
+    fi
+    deb_quarantine_exists "$deb_quarantine_root" || error 'Quarantine is empty'
+    deb_cleanup_start=$(deb_cleanup_launcher) || return 1
+    plan=$(shh_with_operation_lock --shared deb_quarantine_plan "$operation" "$@") || return 1
+    deb_apply "$plan" "$operation"
+)
+
+deb_quarantine_lines() {
+    line list '' 'List quarantine' '>'
+    if [ "$distro" = kiss ]; then line restore '' 'Restore selected' '>'; fi
+    line purge '' 'Purge selected' '>'
+    line :back '' 'Back' ''
+}
+
+deb_quarantine_act() (
+    local rows picked id rest reply
+    if [ "$1" = list ]; then deb_show 'Quarantine' "$(deb_quarantine_list 2>&1)"; return; fi
+    unset FZF_DEFAULT_OPTS FZF_DEFAULT_OPTS_FILE
+    rows=$(deb_quarantine_list "$1") && [ -n "$rows" ] || return 0
+    picked=$(printf '%s\n' "$rows" |
+        fzf --no-input --multi --delimiter="$tab" --with-nth=1,2,3,7 --border-label=' Quarantine ' \
+            --header='Tab: select   Enter: review   Esc: back') || return 0
+    set -- "$1"
+    while IFS="$tab" read -r id rest; do
+        deb_quarantine_id "$id" || return 0
+        set -- "$@" "$id"
+    done <<SELECTED
+$picked
+SELECTED
+    deb_quarantine_request "$@" || :
+    printf 'Press Enter to return to quarantine. ' >&2
+    IFS= read -r reply || :
+)
 
 deb_act() {
     local plan reply
@@ -1113,7 +1501,9 @@ deb_act() {
             if [ "$1" = review ]; then
                 loop 'Review candidates' 'Enter: open   Esc: back' deb_review_lines deb_review_act
             elif plan=$(deb_select); then deb_show 'Cleanup plan' "$plan"; fi ;;
-        history) deb_show 'Cleanup history' "$(deb_history)" ;;
+        history) deb_show 'Cleanup history' "$(deb_history 2>&1)" ;;
+        quarantine)
+            loop Quarantine 'Enter: open   Esc: back' deb_quarantine_lines deb_quarantine_act ;;
         clean)
             deb_clean || :
             deb_scanned=0
@@ -1130,9 +1520,12 @@ deb_main() {
     local red="$red" white="$white" reset="$reset" deb_elapsed=''
     if [ ! -t 2 ] || [ "${TERM:-dumb}" = dumb ]; then red='' white='' reset=''; fi
     local deb_scanned=0 deb_partial=0 deb_installed='' deb_protected='' deb_protection_ok=0 deb_db_ok=0
+    local deb_quarantine_root=$HOME/.local/state/shh/debloater/quarantine
     case "${1:-}" in
         --help) usage debloater; return ;;
         --history) deb_history; return ;;
+        --quarantine) deb_quarantine_list; return ;;
+        --restore|--purge) local operation=${1#--}; shift; deb_quarantine_request "$operation" "$@"; return ;;
         --dry-run) if [ ! -t 0 ] || [ ! -t 1 ]; then echo 'No actions selected'; return; fi ;;
     esac
     if command -v deb_source_root >/dev/null; then deb_categories="$deb_categories$deb_nl"'sources|Source cache'; fi

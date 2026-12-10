@@ -52,10 +52,14 @@ usage() {
                 '  --duplicates  Inspect duplicate executables.' \
                 '  --cache       Inspect package caches.' \
                 '  --history     Read cleanup history.' \
+                '  --quarantine  List quarantine entries and their total logical size.' \
                 '  --check       Select candidates in a terminal for a read-only preview.' \
-                '  --clean       On KISS, permanently delete selected cache archives of uninstalled packages.' \
-                '                Review the paths and type DELETE. Finish standalone KISS operations first.' \
-                '                Direct KISS can start after the last check. Only Shhware shares the lock.'
+                '  --clean       On KISS, move selected cache archives of uninstalled packages to quarantine.' \
+                '  --restore ID...  Restore selected quarantine entries to their original paths.' \
+                '  --purge ID...    Permanently delete selected entries after separate confirmation.' \
+                '  Quarantine and restore require hard links on the same mount. Quarantine keeps the file data.' \
+                '  Finish standalone KISS operations first. Only Shhware shares the lock.' \
+                '  Interrupted processes can leave pending entries. Power-loss durability is not guaranteed.'
             example='shh debloater --check' ;;
         doctor) echo 'usage: shh doctor OPTION'
             printf '%s\n' 'Choose one diagnostic mode.' \
@@ -100,7 +104,8 @@ if [ "${1:-}" = debloater ]; then
     export PATH LC_ALL=C
     unset CDPATH
     case "$#:${2:-}" in
-        1:|2:--list|2:--build|2:--scan|2:--packages|2:--duplicates|2:--cache|2:--history|2:--dry-run|2:--check|2:--clean) ;;
+        1:|2:--list|2:--build|2:--scan|2:--packages|2:--duplicates|2:--cache|2:--history|2:--quarantine|2:--dry-run|2:--check|2:--clean) ;;
+        *:--restore|*:--purge) [ "$#" -ge 3 ] || { usage debloater >&2; exit 2; } ;;
         *) usage debloater >&2; exit 2 ;;
     esac
 fi

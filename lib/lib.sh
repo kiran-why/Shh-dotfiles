@@ -74,9 +74,10 @@ shh_safe_directory() (
     done
 )
 
-# Keep the lock in a waiting shell. Workers and their descendants get no lock fd.
+# Keep the lock in a waiting shell. Only quarantine operations inherit the fd.
 shh_with_operation_lock() (
-    local uid dir lock entry saved_umask
+    local uid dir lock entry saved_umask lock_mode=exclusive
+    case "$1" in --shared|--worker) lock_mode=${1#--}; shift ;; esac
     uid=$(id -u) && [ "$uid" != 0 ] || error 'Operation lock requires an unprivileged user'
     command -v flock >/dev/null || error 'Operation blocked: flock is unavailable'
     dir=$HOME
@@ -84,6 +85,7 @@ shh_with_operation_lock() (
     for entry in .local state shh; do
         dir=$dir/$entry
         if [ ! -d "$dir" ] && [ ! -L "$dir" ]; then
+            [ "$lock_mode" != shared ] || error "Operation lock directory is unavailable: $dir"
             mkdir -m 700 "$dir" 2>/dev/null || [ -d "$dir" ] || error "Cannot create operation lock directory: $dir"
         fi
         shh_safe_directory "$dir" "$uid" || error "Unsafe operation lock directory: $dir"
@@ -93,18 +95,24 @@ shh_with_operation_lock() (
         [ -f "$lock" ] && [ ! -L "$lock" ] && [ "$(stat -c '%u:%a:%h' "$lock")" = "$uid:600:1" ] ||
             error "Unsafe operation lock file: $lock"
     fi
-    saved_umask=$(umask)
-    umask 077
-    exec 9>>"$lock" || error "Cannot open operation lock: $lock"
-    umask "$saved_umask"
-    flock -n 9 || error "Operation blocked: another Shhware operation holds the lock or flock failed: $lock"
+    if [ "$lock_mode" = shared ]; then
+        exec 9<"$lock" || error "Cannot read operation lock: $lock"
+        flock -sn 9 || error "Operation blocked: another Shhware operation holds the lock or flock failed: $lock"
+    else
+        saved_umask=$(umask)
+        umask 077
+        exec 9>>"$lock" || error "Cannot open operation lock: $lock"
+        umask "$saved_umask"
+        flock -n 9 || error "Operation blocked: another Shhware operation holds the lock or flock failed: $lock"
+    fi
     [ -f "$lock" ] && [ ! -L "$lock" ] &&
         [ "$(stat -Lc '%u:%a:%h:%d:%i' /proc/self/fd/9)" = "$uid:600:1:$(stat -c '%d:%i' "$lock")" ] ||
         error "Operation lock changed: $lock"
     trap 'exit 129' HUP
     trap 'exit 130' INT
     trap 'exit 143' TERM
-    (exec 9>&-; "$@")
+    if [ "$lock_mode" = worker ]; then "$@"
+    else (exec 9>&-; "$@"); fi
 )
 
 # █    ▀█▀ ▄▀▀▀ ▀▀█▀▀ ▄▀▀▀ 
