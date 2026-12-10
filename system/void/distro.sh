@@ -284,11 +284,23 @@ deb_xbps_names() {
 deb_installed_packages() {
     local rows versions
     rows=$(xbps-query -l) || return 1
-    versions=$(printf '%s\n' "$rows" | awk 'NF && $1!="ii" {exit 1} NF {print $2}') || return 1
+    versions=$(printf '%s\n' "$rows" | awk -v mode="${1:-}" '
+        NF && (NF<2 || ($1!="ii" && (mode!="observe" || $1 !~ /^(hr|uu)$/))) {exit 1}
+        NF {print $2}') || return 1
     [ -n "$versions" ] || return 0
     printf '%s\n' "$versions" | xargs -n 64 xbps-uhelper getpkgname
 }
 deb_orphans() { deb_xbps_names -O; }
+deb_leaf_packages() (
+    local manual pkg reverse
+    manual=$(deb_xbps_names -m) || return 1
+    set -f
+    for pkg in $manual; do
+        deb_pkg_name "$pkg" || return 1
+        reverse=$(xbps-query -X "$pkg") || return 1
+        [ -n "$reverse" ] || printf '%s\n' "$pkg"
+    done
+)
 deb_native_protection() {
     local deps
     deb_xbps_names -H && deb_xbps_names -m || return 1
@@ -297,6 +309,7 @@ deb_native_protection() {
     [ -z "$deps" ] || printf '%s\n' "$deps" | xargs -n 64 xbps-uhelper getpkgname
 }
 deb_package_version() { local v; v=$(xbps-query -p pkgver "$1") || return 1; printf '%s\n' "${v#"$1-"}"; }
+deb_native_package_state() { xbps-query -p state "$1"; }
 deb_owner() {
     local rows
     rows=$(xbps-query -o "$1") || return 1
@@ -312,10 +325,27 @@ ROWS
     xbps-uhelper getpkgname "$owner"
 }
 deb_native_plan() {
-    local rows versions version
-    rows=$(xbps-remove -n -- "$@") || return 1
-    versions=$(printf '%s\n' "$rows" | awk 'NF!=6 || $2!="remove" {exit 1} {print $1}') || return 1
-    for version in $versions; do xbps-uhelper getpkgname "$version" || return 1; done
+    local rows versions pkgver name version
+    rows=$(xbps-remove -nR -- "$@") || return 1
+    versions=$(printf '%s\n' "$rows" | awk 'NF!=6 || $2!="remove" || $5 !~ /^[0-9]+$/ || $6 !~ /^[0-9]+$/ {exit 1} {print $1}') || return 1
+    while IFS= read -r pkgver; do
+        name=$(xbps-uhelper getpkgname "$pkgver") && version=$(xbps-uhelper getpkgversion "$pkgver") || return 1
+        [ "$pkgver" = "$name-$version" ] || return 1
+        printf '%s=%s\n' "$name" "$version"
+    done <<VERSIONS
+$versions
+VERSIONS
+}
+
+deb_native_database_stamp() (
+    [ -z "${XBPS_ARCH:-}${XBPS_TARGET_ARCH:-}" ] || return 1
+    sha256sum /var/db/xbps/pkgdb-0.38.plist
+)
+
+# Enable only an XBPS and sudo transport verified on the target system.
+deb_native_removal_available() { return 1; }
+deb_native_remove() {
+    exec env -i PATH=/usr/bin:/bin LC_ALL=C /usr/bin/sudo -n -- /usr/bin/xbps-remove -R -r / -- "$@"
 }
 deb_manager_names='xbps-install xbps-remove xbps-reconfigure xbps-rindex xbps-src'
 deb_cache_roots() {

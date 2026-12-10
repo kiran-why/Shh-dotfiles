@@ -51,12 +51,13 @@ usage() {
                 '  --packages    Inspect package candidates (leaf packages on KISS).' \
                 '  --duplicates  Inspect duplicate executables.' \
                 '  --cache       Inspect package caches.' \
-                '  --history     Read cleanup history.' \
+                '  --history     Read file and package cleanup history.' \
                 '  --quarantine  List quarantine entries and their total logical size.' \
                 '  --check       Select candidates in a terminal for a read-only preview.' \
                 '  --clean       On KISS, move selected cache archives of uninstalled packages to quarantine.' \
                 '  --restore ID...  Restore selected quarantine entries to their original paths.' \
                 '  --purge ID...    Permanently delete selected entries after separate confirmation.' \
+                '  --remove-packages  Review selected orphan packages and confirm native removal when supported.' \
                 '  Quarantine and restore require hard links on the same mount. Quarantine keeps the file data.' \
                 '  Finish standalone KISS operations first. Only Shhware shares the lock.' \
                 '  Interrupted processes can leave pending entries. Power-loss durability is not guaranteed.'
@@ -104,7 +105,7 @@ if [ "${1:-}" = debloater ]; then
     export PATH LC_ALL=C
     unset CDPATH
     case "$#:${2:-}" in
-        1:|2:--list|2:--build|2:--scan|2:--packages|2:--duplicates|2:--cache|2:--history|2:--quarantine|2:--dry-run|2:--check|2:--clean) ;;
+        1:|2:--list|2:--build|2:--scan|2:--packages|2:--duplicates|2:--cache|2:--history|2:--quarantine|2:--dry-run|2:--check|2:--clean|2:--remove-packages) ;;
         *:--restore|*:--purge) [ "$#" -ge 3 ] || { usage debloater >&2; exit 2; } ;;
         *) usage debloater >&2; exit 2 ;;
     esac
@@ -323,7 +324,7 @@ case "${1:-}" in
                     [ ! -f "$distro_file" ] || . "$distro_file"
                     # API 1 modules also serve older linked entry points.
                     [ "${2:-}" != --check ] || set -- debloater --dry-run
-                    case "${2:-}" in ''|--dry-run|--clean) load_module tui ;;
+                    case "${2:-}" in ''|--dry-run|--clean|--remove-packages) load_module tui ;;
                         --scan|--list|--build|--packages|--duplicates|--cache)
                             if [ -t 0 ] && [ -t 1 ] && [ -t 2 ] && [ "${TERM:-dumb}" != dumb ]; then load_module tui; fi ;;
                     esac

@@ -411,15 +411,17 @@ deb_package_class=Orphan
 deb_base_packages='sudo opendoas eudev udev s6-linux-init artix-s6 efibootmgr dosfstools e2fsprogs util-linux base base-devel pacman glibc filesystem bash coreutils linux linux-firmware grub mkinitcpio s6 s6-rc gcc make binutils'
 deb_package_reason='Dependency with no required or optional consumers'
 deb_installed_packages() { pacman -Qq; }
-deb_orphans() {
+deb_pacman_names() {
     local result rc
-    result=$(pacman -Qdtq 2>&1) || {
+    result=$(pacman "$1" 2>&1) || {
         rc=$?
         [ "$rc" = 1 ] && [ -z "$result" ] && [ -n "$deb_installed" ] && return 0
         return 1
     }
     printf '%s\n' "$result"
 }
+deb_orphans() { deb_pacman_names -Qdtq; }
+deb_leaf_packages() { deb_pacman_names -Qetq; }
 deb_package_version() {
     local result
     result=$(pacman -Q -- "$1") || return 1
@@ -433,11 +435,21 @@ deb_owner() {
     }
     printf '%s\n' "$result"
 }
-deb_native_protection() {
-    local db
-    pacman-conf HoldPkg || return 1
+deb_native_protection() (
+    local db patterns pattern pkg
+    patterns=$(pacman-conf HoldPkg) || return 1
+    (
+        set -f
+        for pattern in $patterns; do
+            for pkg in $deb_installed; do
+                case "$pkg" in $pattern) printf '%s\n' "$pkg" ;; esac
+            done
+        done
+    ) || return 1
+    deb_pacman_names -Qeq || return 1
     case "$deb_nl$deb_installed$deb_nl" in *"${deb_nl}pacman$deb_nl"*) ;; *) return 0 ;; esac
     db=$(pacman-conf DBPath) || return 1
+    set +f
     awk '
         /^%/ {field=$0; next} !NF {next}
         field=="%NAME%" {pkg=$0; providers[pkg]=providers[pkg] " " pkg}
@@ -453,8 +465,24 @@ deb_native_protection() {
             }
         }
         END {protect("pacman"); if (bad || !providers["pacman"]) exit 1}' "$db"/local/*/desc
+)
+deb_native_plan() { pacman -Rsp --print-format '%n=%v' -- "$@"; }
+
+deb_native_database_stamp() (
+    local db hashes
+    [ "$(pacman-conf RootDir)" = / ] || return 1
+    db=$(pacman-conf DBPath) && [ "${db%/}" = /var/lib/pacman ] || return 1
+    set +f
+    hashes=$(sha256sum "$db"/local/*/desc) || return 1
+    printf '%s\n' "$hashes" | sha256sum
+)
+
+# Enable only a pacman and sudo transport verified on the target system.
+deb_native_removal_available() { return 1; }
+deb_native_remove() {
+    exec env -i PATH=/usr/bin:/bin LC_ALL=C /usr/bin/sudo -n -- \
+        /usr/bin/pacman -Rs --root / --dbpath /var/lib/pacman --color never -- "$@"
 }
-deb_native_plan() { pacman -Rp --print-format '%n' -- "$@"; }
 deb_manager_names='pacman makepkg yay paru'
 deb_cache_roots() { pacman-conf CacheDir; }
 deb_archive_id() {

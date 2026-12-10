@@ -101,7 +101,10 @@ deb_protection() (
     for pkg in $deb_base_packages ${build_tools:-}; do printf '%s\tBase system or toolchain\n' "$pkg"; done
     [ -r "$components_file" ] || return 1
     optional=$(awk -F'|' '!/^#/ {print $2}' "$components_file") || return 1
-    hardware=$(sh "${hardware_script:-scripts/hardware}" 2>/dev/null) || hardware=''
+    hardware=$(sh "${hardware_script:-scripts/hardware}" 2>/dev/null) || {
+        [ "${deb_package_strict:-0}" = 0 ] || return 1
+        hardware=''
+    }
     drivers=$(gpu_drivers "$hardware") || return 1
     for name in common $drivers; do
         csv=$packages_dir/$name.csv
@@ -135,26 +138,36 @@ deb_package_gate() {
 }
 
 deb_packages() {
-    local leaves pkg gate status risk measurements size quality version
+    local orphans leaves='' candidates pkg gate status risk measurements size quality version reason class
     [ "$deb_db_ok" = 1 ] || { deb_notice 'UNKNOWN: installed database unavailable' 1; return; }
     [ -n "$deb_installed" ] || return 0
-    leaves=$(deb_orphans 2>/dev/null) || { deb_notice 'UNKNOWN: package candidate query failed' 1; return; }
+    orphans=$(deb_orphans 2>/dev/null) || { deb_notice 'UNKNOWN: package candidate query failed' 1; return; }
+    if [ "${deb_verifying:-0}" = 0 ] && command -v deb_leaf_packages >/dev/null; then
+        leaves=$(deb_leaf_packages 2>/dev/null) || { deb_notice 'UNKNOWN: leaf package query failed' 1; leaves=''; }
+    fi
+    candidates=$(printf '%s\n%s\n' "$orphans" "$leaves" | awk 'NF && !seen[$0]++') || return 1
     measurements=''
-    [ "${deb_verifying:-0}" = 1 ] || measurements=$(deb_package_sizes "$leaves") || measurements=''
+    [ "${deb_verifying:-0}" = 1 ] || measurements=$(deb_package_sizes "$candidates") || measurements=''
     while IFS= read -r pkg; do
         [ -n "$pkg" ] || continue
         case "$deb_nl$deb_installed$deb_nl" in *"$deb_nl$pkg$deb_nl"*) deb_pkg_name "$pkg" ;; *) false ;; esac || {
             deb_notice 'UNKNOWN: unexpected package identifier' 1; continue
         }
         gate=$(deb_package_gate "$pkg")
+        class=$deb_package_class reason=$deb_package_reason
+        case "$deb_nl$orphans$deb_nl" in
+            *"$deb_nl$pkg$deb_nl"*) ;;
+            *) class=Leaf; reason='Explicitly installed; no reverse dependencies' ;;
+        esac
         case "$gate" in
             protected) status=Protected
                 risk=$(printf '%s\n' "$deb_protected" | awk -F '\t' -v p="$pkg" '$1==p {print $2;exit}')
                 risk=${risk:-System package} ;;
             blocked) status=Blocked; risk='Incomplete protection data' ;;
-            *) status=$deb_package_class; risk='Verify use and full native transaction'
+            *) status=$class; risk='Verify use and full native transaction'
                 case "$pkg" in bubblewrap|gcompat|tzdata|gdb|ripgrep|github-cli|perl|pigz) status=Review ;; esac ;;
         esac
+        [ "$class" = "$deb_package_class" ] || [ "$gate" = blocked ] || status=Leaf
         size=UNKNOWN quality=UNKNOWN
         case "$deb_nl$measurements" in *"$deb_nl$pkg$tab"*)
             size=$deb_nl$measurements; size=${size#*"$deb_nl$pkg$tab"}
@@ -165,9 +178,9 @@ deb_packages() {
             version=UNKNOWN
             if [ "$gate" = review ]; then status=Blocked; gate=blocked; risk='Installed version unavailable'; fi
         fi
-        printf '%s\t%s\t%s\t%s\t%s\t%s\tpackage:%s\t%s\t%s\tinstalled\t%s\n' "$deb_category" "$pkg" "$deb_package_reason" "$size" "$pkg" "$risk" "$version" "$status" "$gate" "$quality"
+        printf '%s\t%s\t%s\t%s\t%s\t%s\tpackage:%s\t%s\t%s\tinstalled\t%s\n' "$deb_category" "$pkg" "$reason" "$size" "$pkg" "$risk" "$version" "$status" "$gate" "$quality"
     done <<PACKAGES
-$leaves
+$candidates
 PACKAGES
 }
 
@@ -578,8 +591,9 @@ deb_view() {
                 print "  " detail " | Owner: " $5 " | " gate " | " $6
             }
             if(mode=="rows" && ((key==filter && gate!="protected") || (filter=="protected" && key=="packages" && gate=="protected") ||
-                (filter=="select" && first && gate=="review"))) {
-                mark=filter=="select"?(index(selected," " NR " ")?"[x] ":"[ ] "):""
+                (filter=="select" && first && gate=="review") ||
+                (filter=="remove" && key=="packages" && state=="Orphan" && first && gate=="review"))) {
+                mark=filter=="select" || filter=="remove"?(index(selected," " NR " ")?"[x] ":"[ ] "):""
                 row=sprintf("%s%-24.24s %13s  %s",mark,name,size_label,state)
                 print NR "\t" row "\t" path "\t" detail "\t" size_label "\t" $5 "\t" gate " | " $6
             }
@@ -729,30 +743,57 @@ deb_matches() {
 
 # Capture every transaction member and version before showing the group.
 deb_transaction() (
-    local native pkg version members=''
-    native=$(deb_native_plan "$@" 2>/dev/null) && [ -n "$native" ] || {
+    local native member pkg version seen=' ' members=''
+    command -v deb_native_plan >/dev/null && native=$(deb_native_plan "$@") && [ -n "$native" ] || {
         echo 'complete native transaction unavailable'; return 1
     }
-    for pkg do
-        case "$deb_nl$native$deb_nl" in *"$deb_nl$pkg$deb_nl"*) ;; *) echo 'incomplete transaction'; return 1 ;; esac
-    done
-    while IFS= read -r pkg; do
-        deb_pkg_name "$pkg" || { echo 'ambiguous transaction'; return 1; }
+    while IFS= read -r member; do
+        pkg=${member%%=*}; version=${member#*=}
+        [ "$pkg" != "$member" ] && deb_pkg_name "$pkg" && deb_version_valid "$version" || { echo 'ambiguous transaction'; return 1; }
+        case "$seen" in *" $pkg "*) echo 'duplicate transaction member'; return 1 ;; esac
+        seen="$seen$pkg "
         case "$deb_nl$deb_installed$deb_nl" in *"$deb_nl$pkg$deb_nl"*) ;; *) echo 'unverified transaction member'; return 1 ;; esac
         [ "$(deb_package_gate "$pkg")" = review ] || { echo "$pkg — Protected transaction member"; return 1; }
-        version=$(deb_package_version "$pkg") && deb_version_valid "$version" || { echo 'unknown transaction version'; return 1; }
-        members="${members:+$members }$pkg=$version"
+        [ "$(deb_package_version "$pkg")" = "$version" ] || { echo 'changed transaction version'; return 1; }
+        members="${members:+$members$deb_nl}$member"
     done <<PACKAGES
 $native
 PACKAGES
-    printf '%s\n' "$members"
+    for pkg do
+        case "$seen" in *" $pkg "*) ;; *) echo 'incomplete transaction'; return 1 ;; esac
+    done
+    members=$(printf '%s\n' "$members" | LC_ALL=C sort) || return 1
+    printf '%s\n' "$members" | paste -sd ' ' -
+)
+
+deb_package_available() {
+    case "$distro" in artix|void) ;; *) return 1 ;; esac
+    command -v deb_native_removal_available >/dev/null && deb_native_removal_available
+}
+
+deb_package_snapshot() (
+    local database config=missing sources snapshot
+    database=$(deb_native_database_stamp) || return 1
+    if [ -e "$shh_config" ] || [ -L "$shh_config" ]; then
+        config=$(sha256sum "$shh_config") || return 1
+    fi
+    set +f
+    [ -r "$packages_dir/common.csv" ] || return 1
+    sources=$(sha256sum "$components_file" "$packages_dir"/*.csv) || return 1
+    snapshot=$(printf '%s\n' "$database" "$config" "$sources" | sha256sum) || return 1
+    printf '%s\n' "${snapshot%% *}"
 )
 
 # Prefix each original observation with operation, disposition, explanation and verification data.
 deb_plan() (
     local mode=${1:-} old=$deb_records ids=$deb_selected checked=$deb_checked deb_verifying=1
     local id row category encoded rest gate op verdict note guard fresh packages='' package_rows='' transaction='' invalid=0 seen=' '
+    local deb_package_strict=0 stamp=''
     case "$ids" in *[!\ ]*) ;; *) return 0 ;; esac
+    if [ "$mode" = remove ]; then
+        deb_package_strict=1
+        if deb_package_available; then stamp=$(deb_package_snapshot) || invalid=1; fi
+    fi
     deb_settings_read
     deb_scan $checked
     for id in $ids; do
@@ -771,6 +812,7 @@ deb_plan() (
         elif ! printf '%s\n' "$deb_enabled" | grep -Fq " $category "; then note='Category disabled'
         elif [ "$category" = packages ]; then
             deb_pkg_name "$encoded" || return 1
+            if [ "$mode" = remove ] && [ "$(printf '%s\n' "$fresh" | cut -f8)" != Orphan ]; then invalid=1; fi
             packages="${packages:+$packages }$encoded"
             package_rows="${package_rows:+$package_rows$deb_nl}$row"
             continue
@@ -788,10 +830,15 @@ deb_plan() (
     done
     [ -n "$packages" ] || return 0
     note='Package execution is blocked'
+    verdict=Blocked
+    if [ "$mode" = remove ] && [ "$deb_partial" = 1 ]; then invalid=1; fi
     if [ "$invalid" = 1 ]; then note='Selected package group changed'; transaction=-
-    elif ! transaction=$(deb_transaction $packages); then note=$transaction; transaction=-; fi
+    elif ! transaction=$(deb_transaction $packages); then note=$transaction; transaction=-
+    elif [ "$mode" = remove ] && [ -n "$stamp" ] && [ "$stamp" = "$(deb_package_snapshot)" ]; then
+        note='Eligible for native removal'; verdict=Ready; transaction="$transaction|$stamp"
+    fi
     while IFS= read -r row; do
-        printf 'remove-package\tBlocked\t%s\t%s\t%s\n' "$note" "$transaction" "$row"
+        printf 'remove-package\t%s\t%s\t%s\t%s\n' "$verdict" "$note" "$transaction" "$row"
     done <<PACKAGES
 $package_rows
 PACKAGES
@@ -799,6 +846,7 @@ PACKAGES
 
 deb_preview() (
     local plan=$1 mode=${2:-} deb_records deb_selected category encoded op verdict note guard rest pkg reason size owner risk shown=''
+    local members
     [ -n "$plan" ] || { echo 'No actions selected'; return; }
     deb_records=$(printf '%s\n' "$plan" | cut -f5-)
     deb_selected=$(printf '%s\n' "$plan" | awk '{printf " %d",NR} END {print " "}')
@@ -809,14 +857,33 @@ deb_preview() (
         if [ "$category" = packages ]; then
             printf 'Requested packages: %s\n' "$encoded"
             if [ "$guard" != - ] && [ "$guard" != "$shown" ]; then
-                for pkg in $guard; do printf 'Preview removal: %s (%s)\n' "${pkg%%=*}" "${pkg#*=}"; done
+                members=${guard%%|*}
+                for pkg in $members; do printf 'Preview removal: %s (%s)\n' "${pkg%%=*}" "${pkg#*=}"; done
+                deb_package_estimate "$members"
                 shown=$guard
             fi
         fi
     done <<PLAN
 $plan
 PLAN
-    if [ "$mode" != clean ]; then echo 'Preview only. No files or packages will be removed.'; fi
+    case "$mode" in clean|remove) ;; *) echo 'Preview only. No files or packages will be removed.' ;; esac
+)
+
+deb_package_estimate() (
+    local pkg names='' sizes
+    for pkg in $1; do names="${names:+$names }${pkg%%=*}"; done
+    sizes=$(deb_package_sizes "$names") || sizes=''
+    printf '%s\n' "$sizes" | awk -F '\t' -v names="$names" '
+        BEGIN {n=split(names, list, " "); for(i=1;i<=n;i++) wanted[list[i]]=1}
+        NF==3 && wanted[$1] && !seen[$1]++ {
+            if ($2 ~ /^[0-9]+$/ && $3=="Full") {bytes+=$2; exact++}
+            else if ($3=="Rounded") rounded++
+        }
+        END {
+            printf "Estimated installed size: %s", exact ? sprintf("%.0f bytes",bytes) : "unknown"
+            if (exact<n) printf " (%d rounded, %d unknown; excluded from subtotal)", rounded,n-exact-rounded
+            print ""
+        }'
 )
 
 deb_confirm() {
@@ -848,6 +915,14 @@ deb_confirm() {
             echo 'Cleanup blocked: selection changed or cannot be verified' >&2
             return 1
         fi
+    elif [ "$mode" = remove ]; then
+        deb_package_available && printf '%s\n' "$1" | awk -F '\t' '$1!="remove-package" || $2!="Ready" || $5!="packages" {exit 1}' || {
+            echo 'Package removal blocked: native confirmation or selection unavailable' >&2
+            return 1
+        }
+        printf '%s\n' 'Removing packages changes the system. Debloater cannot restore them.' >&2
+        expected=REMOVE
+        printf 'Type %s to remove the listed packages: ' "$expected" >&2
     else printf 'Confirm selected operations? [y/N] ' >&2; fi
     IFS= read -r answer && [ "$answer" = "$expected" ]
 }
@@ -946,9 +1021,174 @@ deb_apply() {
     deb_confirm "$1" "$mode" || return 1
     case "$mode" in
         clean|restore|purge) shh_with_operation_lock --worker deb_apply_confirmed "$1" "$mode" ;;
+        remove) shh_with_operation_lock --worker deb_apply_packages "$1" ;;
         *) deb_apply_confirmed "$1" ;;
     esac
 }
+
+deb_verify_packages() (
+    local stamp=$1 members=$2 pkg row deb_verifying=1 deb_package_strict=1
+    shift 2
+    [ "$(deb_package_snapshot)" = "$stamp" ] || return 1
+    deb_settings_read
+    case "$deb_enabled" in *' packages '*) ;; *) return 1 ;; esac
+    deb_scan packages
+    [ "$deb_partial" = 0 ] || return 1
+    for pkg do
+        row=$(deb_lookup packages "$pkg") || return 1
+        [ "$(printf '%s\n' "$row" | cut -f8,9)" = "Orphan${tab}review" ] || return 1
+    done
+    [ "$(deb_transaction "$@")" = "$members" ] && [ "$(deb_package_snapshot)" = "$stamp" ]
+)
+
+# Only accept the full removal summary and final prompt from a known format.
+deb_removal_transcript() {
+    [ "$(tail -c 1 "$1")" = ' ' ] || return 1
+    LC_ALL=C awk -v style="$distro" -v members="$2" '
+        BEGIN {
+            total=split(members, expected, " ")
+            for (i=1; i<=total; i++) {
+                token=expected[i]; sub(/=/,"-",token)
+                if (wanted[token]++) bad=1
+            }
+        }
+        /[^ -~\t]/ {bad=1; next}
+        prompt {bad=1; next}
+        /^ *$/ {next}
+        style=="artix" && $0=="checking dependencies..." && !header && !checking++ {next}
+        style=="artix" && /^Packages \([1-9][0-9]*\)[ ]+/ && !header {
+            count=$2; gsub(/[()]/,"",count); header=1
+            $1=$2=""
+        }
+        style=="void" && /^[1-9][0-9]* packages? will be removed:$/ && !header {
+            count=$1; header=1; next
+        }
+        (style=="artix" && $0==":: Do you want to remove these packages? [Y/n] ") ||
+        (style=="void" && $0=="Do you want to continue? [Y/n] ") {prompt=1; next}
+        (style=="artix" && /^Total Removed Size: +[0-9.]+ [KMGTPE]?i?B *$/) ||
+        (style=="void" && /^(Size freed on disk:|Space available on disk:) +[0-9.]+ ?[KMGTPE]?B? *$/) {
+            label=$0; sub(/:.*/, "", label)
+            if (seen!=total || size_line[label]++) bad=1
+            sizes=1; next
+        }
+        !header || sizes {bad=1; next}
+        {
+            for (i=1; i<=NF; i++) {
+                if ($i=="") continue
+                if (wanted[$i]!=1) bad=1
+                wanted[$i]++; seen++
+            }
+        }
+        END {if (bad || !prompt || !header || seen!=total || count!=total) exit 1}
+    ' "$1"
+}
+
+deb_package_log() {
+    local pending
+    pending=$(mktemp "$entry/.meta.XXXXXX") || return 1
+    if printf '1\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+        "$1" "$distro" "$started" "$2" "$requested" "$members" "$3" >"$pending" &&
+        mv -fT "$pending" "$entry/meta"; then return 0; fi
+    rm -f "$pending"
+    return 1
+}
+
+deb_package_result() (
+    local installed member pkg version state result= missing=0 present=0 partial=0 unknown=0
+    installed=$(deb_installed_packages observe) || { printf 'Needs attention\tPackage database unavailable\n'; return; }
+    for member in $2; do
+        pkg=${member%%=*}; version=${member#*=}
+        case "$deb_nl$installed$deb_nl" in
+            *"$deb_nl$pkg$deb_nl"*)
+                state=present
+                if [ "$(deb_package_version "$pkg")" != "$version" ]; then state=changed
+                elif command -v deb_native_package_state >/dev/null; then
+                    state=$(deb_native_package_state "$pkg") || state=unknown
+                    case "$state" in installed) state=present ;; half-removed|unpacked) ;; *) state=unknown ;; esac
+                fi
+                case "$state" in
+                    present) present=$((present + 1)) ;;
+                    half-removed) partial=1 ;;
+                    *) unknown=1 ;;
+                esac
+                result="$result $member:$state" ;;
+            *) missing=$((missing + 1)); result="$result $member:absent" ;;
+        esac
+    done
+    if [ "$unknown" = 1 ]; then printf 'Needs attention';
+    elif [ "$partial" = 1 ]; then printf 'Partial';
+    elif [ "$1" = 0 ] && [ "$present" = 0 ]; then printf 'Completed';
+    elif [ "$missing" = 0 ]; then printf 'Failed';
+    else printf 'Partial'; fi
+    printf '\t%s\n' "${result# }"
+)
+
+deb_apply_packages() (
+    local plan=$1 requested guard members stamp launcher child='' sent=0 work entry started result rc=0 tries=0 size line
+    local deb_cleanup_uid deb_quarantine_root=${deb_quarantine_root%/*}/packages
+    deb_package_available || error 'Package removal blocked: native protocol is unverified'
+    launcher=$(deb_cleanup_launcher) || return 1
+    requested=$(printf '%s\n' "$plan" | awk -F '\t' '
+        $1!="remove-package" || $2!="Ready" || $5!="packages" || $12!="Orphan" || $13!="review" ||
+        $6 !~ /^[a-zA-Z0-9_.+][a-zA-Z0-9_.+-]*$/ || seen[$6]++ || (NR>1 && $4!=guard) {bad=1}
+        {guard=$4; names=names (NR==1 ? "" : " ") $6}
+        END {if (bad || !NR) exit 1; print names}') || return 1
+    guard=$(printf '%s\n' "$plan" | awk -F '\t' 'NR==1 {print $4; exit}') || return 1
+    members=${guard%%|*}; stamp=${guard#*|}
+    [ -n "$members" ] && [ "${#stamp}" = 64 ] || return 1
+    case "$stamp" in *[!0-9a-f]*) return 1 ;; esac
+    set -f
+    set -- $requested
+    deb_verify_packages "$stamp" "$members" "$@" || error 'Package removal blocked: plan changed'
+    deb_package_auth || return 1
+    umask 077
+    deb_cleanup_uid=$(id -u) && deb_quarantine_prepare || return 1
+    work=$(mktemp -d "$deb_quarantine_root/.run.XXXXXXXXXX") || return 1
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap '
+        trap "" HUP INT TERM
+        exec 8>&-
+        if [ -n "$child" ]; then
+            [ "$sent" = 1 ] || kill -TERM "$child" 2>/dev/null || :
+            wait "$child" 2>/dev/null || :
+        fi
+        rm -f "$work/input" "$work/output"
+        rmdir "$work"
+    ' EXIT
+    mkfifo "$work/input" && exec 8<>"$work/input" || return 1
+    deb_native_remove "$@" <"$work/input" >"$work/output" 2>&1 8>&- 9>&- &
+    child=$!
+    while :; do
+        size=$(stat -c %s "$work/output" 2>/dev/null) || size=0
+        [ "$size" -le 262144 ] || error 'Package removal blocked: unexpected manager output'
+        if [ "$size" -gt 0 ] && deb_removal_transcript "$work/output" "$members"; then break; fi
+        [ "$tries" -lt 8 ] && kill -0 "$child" 2>/dev/null ||
+            error 'Package removal blocked: manager did not present the expected transaction'
+        tries=$((tries + 1)); sleep 1
+    done
+    deb_verify_packages "$stamp" "$members" "$@" || error 'Package removal blocked: plan or protection changed'
+    started=$(deb_quarantine_now) && entry=$(mktemp -d "$deb_quarantine_root/p.XXXXXXXXXX") &&
+        deb_package_log Pending - - || error 'Package removal blocked: could not record intent'
+    [ "$(deb_package_snapshot)" = "$stamp" ] && deb_removal_transcript "$work/output" "$members" &&
+        kill -0 "$child" 2>/dev/null &&
+        [ "$(deb_cleanup_launcher)" = "$launcher" ] || error 'Package removal blocked: confirmation no longer valid'
+    sent=1
+    printf 'y\n' >&8 || return 1
+    exec 8>&-
+    wait "$child" || rc=$?
+    child=''
+    result=$(deb_package_result "$rc" "$members") || return 1
+    deb_package_log "${result%%"$tab"*}" "$rc" "${result#*"$tab"}" || error 'Could not record package removal result'
+    printf '%s\n' "$result"
+    if [ "${result%%"$tab"*}" != Completed ]; then
+        while IFS= read -r line; do deb_escape "$line"; printf '\n'; done <"$work/output" >&2
+        return 1
+    fi
+)
+
+deb_package_auth() { env -i PATH=/usr/bin:/bin LC_ALL=C /usr/bin/sudo -v; }
 
 # fzf shell-quotes field placeholders. Use them only as printf arguments.
 deb_objects() {
@@ -958,11 +1198,14 @@ deb_objects() {
 }
 
 deb_select() {
-    local mode=${1:-} rows pick id pos=1 header plan title='Preview cleanup' action=preview
-    if [ "$mode" = clean ]; then title='Move KISS archives to quarantine'; action=review; fi
+    local mode=${1:-} rows pick id pos=1 header plan title='Preview cleanup' action=preview filter=select
+    case "$mode" in
+        clean) title='Move KISS archives to quarantine'; action=review ;;
+        remove) title='Remove installed packages'; action=review; filter=remove ;;
+    esac
     deb_selected=' '
     while :; do
-        rows=$(deb_view rows select)
+        rows=$(deb_view rows "$filter")
         if [ -z "$rows" ]; then
             if [ "$mode" = clean ]; then echo 'No eligible candidates'; return; fi
             printf 'No selectable candidates.\n'
@@ -987,9 +1230,9 @@ Tab: toggle   Enter: $action   Esc: cancel
                 ;;
             *)
                 plan=$(deb_plan "$mode") || return 1
-                if [ "$mode" = clean ]; then
+                if [ "$mode" = clean ] || [ "$mode" = remove ]; then
                     if [ -z "$plan" ]; then echo 'No eligible candidates'; return; fi
-                    deb_apply "$plan" clean
+                    deb_apply "$plan" "$mode"
                     return $?
                 fi
                 deb_preview "$plan" || return 1
@@ -1032,6 +1275,24 @@ CANDIDATES
     deb_select clean
 )
 
+deb_remove() (
+    case "$distro" in
+        kiss) error 'Package removal blocked: KISS cannot verify a native removal transaction. Use --packages to review leaf packages.' ;;
+        artix|void) ;;
+        *) error 'Package removal blocked: unsupported distro' ;;
+    esac
+    if ! deb_package_available; then
+        echo 'Package removal blocked: native confirmation protocol is unverified. Preview only.' >&2
+    fi
+    [ -t 0 ] && [ -t 1 ] && [ -t 2 ] && command -v fzf >/dev/null ||
+        error 'Interactive terminal and fzf required to select package candidates'
+    unset FZF_DEFAULT_OPTS FZF_DEFAULT_OPTS_FILE
+    deb_settings_read
+    case "$deb_enabled" in *' packages '*) ;; *) error 'Package candidates are disabled in Settings' ;; esac
+    deb_user_scan packages || return $?
+    deb_select remove
+)
+
 deb_lines() {
     line scan '' 'Scan system' '>'
     line review '' 'Review candidates' '>'
@@ -1039,6 +1300,7 @@ deb_lines() {
     line history '' 'Cleanup history' '>'
     line settings '' 'Settings' '>'
     if [ "$distro" = kiss ]; then line clean '' 'Move to quarantine' '>'; fi
+    line remove '' 'Remove installed packages' '>'
     line quarantine '' 'Quarantine' '>'
     line :back '' 'Back' ''
 }
@@ -1340,8 +1602,32 @@ deb_quarantine_list() {
         END {printf "Quarantine: %d object(s), %.0f logical bytes%s\n",count,bytes,incomplete?" (incomplete)":""}'
 }
 
+deb_package_history() (
+    local root=$1 entry id meta
+    deb_quarantine_directory "$root" || return 1
+    for entry in "$root"/p.*; do
+        deb_quarantine_exists "$entry" || continue
+        id=${entry##*/}
+        case "$id" in *[!a-zA-Z0-9.]*|p.*.*) continue ;; p.??????????) ;; *) continue ;; esac
+        meta=$entry/meta
+        if ! deb_quarantine_directory "$entry" || [ ! -f "$meta" ] || [ -L "$meta" ] ||
+            [ "$(stat -c '%u:%a:%h' "$meta")" != "$deb_cleanup_uid:600:1" ] ||
+            ! LC_ALL=C awk -F '\t' -v id="$id" '
+                END {
+                    if (NR!=1 || NF!=8 || $1!=1 || /[^ -~\t]/ || $3 !~ /^(artix|void)$/ ||
+                        $2 !~ /^(Pending|Needs attention|Completed|Partial|Failed)$/) exit 1
+                    status=($2=="Pending" ? "Needs attention" : $2)
+                    printf "Package removal\t%s\t%s\t%s\t%s\tExit %s\n",id,status,$3,$4,$5
+                    printf "  Requested: %s\n  Plan: %s\n  Observed: %s\n",$6,$7,$8
+                }' "$meta"; then
+            printf 'Package removal\t%s\tNeeds attention\n' "$id"
+        fi
+    done
+)
+
 deb_history() {
-    local deb_cleanup_uid rows='' log=${deb_quarantine_root%/*}/history entry
+    local deb_cleanup_uid rows='' packages='' log=${deb_quarantine_root%/*}/history entry
+    local package_root=${deb_quarantine_root%/*}/packages
     deb_cleanup_uid=$(id -u) || return 1
     if deb_quarantine_exists "$deb_quarantine_root"; then
         rows=$(shh_with_operation_lock --shared deb_quarantine_rows history) || return 1
@@ -1355,7 +1641,12 @@ deb_history() {
             [ "$(stat -c '%u:%h' "$log")" = "$deb_cleanup_uid:1" ] && [ -r "$log" ] ||
             { echo 'Cleanup history unavailable' >&2; return 1; }
         while IFS= read -r entry || [ -n "$entry" ]; do deb_escape "$entry"; printf '\n'; done <"$log"
-    elif [ -z "$rows" ]; then echo 'No cleanup history'; fi
+    fi
+    if deb_quarantine_exists "$package_root"; then
+        packages=$(shh_with_operation_lock --shared deb_package_history "$package_root") || return 1
+        if [ -n "$packages" ]; then printf '%s\n' "$packages"; fi
+    fi
+    if [ -z "$rows$packages" ] && ! deb_quarantine_exists "$log"; then echo 'No cleanup history'; fi
 }
 
 deb_quarantine_target() {
@@ -1504,8 +1795,8 @@ deb_act() {
         history) deb_show 'Cleanup history' "$(deb_history 2>&1)" ;;
         quarantine)
             loop Quarantine 'Enter: open   Esc: back' deb_quarantine_lines deb_quarantine_act ;;
-        clean)
-            deb_clean || :
+        clean|remove)
+            if [ "$1" = clean ]; then deb_clean || :; else deb_remove || :; fi
             deb_scanned=0
             printf 'Press Enter to return to Debloater. ' >&2
             IFS= read -r reply || : ;;
@@ -1530,6 +1821,7 @@ deb_main() {
     esac
     if command -v deb_source_root >/dev/null; then deb_categories="$deb_categories$deb_nl"'sources|Source cache'; fi
     if [ "${1:-}" = --clean ]; then deb_clean; return $?; fi
+    if [ "${1:-}" = --remove-packages ]; then deb_remove; return $?; fi
     deb_settings_read
     case "${1:-}" in
         --scan|--list|--build|--packages|--duplicates|--cache)
