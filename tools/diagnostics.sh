@@ -34,18 +34,143 @@ check_services() {
     done
 }
 
-# Check that every file from the list is there. A broken link counts as
-# missing.
+# Pin the opened file and bound open() if a concurrent replacement is a FIFO.
+diagnostic_read() {
+    timeout -s KILL 2 sh -c '
+        file=$1; shift
+        [ ! -L "$file" ] && [ -f "$file" ] || exit 1
+        exec 3<"$file"
+        [ -f /proc/self/fd/3 ] && [ ! -L "$file" ] &&
+            [ /proc/self/fd/3 -ef "$file" ] || exit 1
+        exec "$@" <&3
+    ' sh "$@" 2>/dev/null
+}
+
+# Keep a validated manifest snapshot in diagnostic_records. Return 2 if
+# unavailable or invalid, including duplicate destinations.
+diagnostic_manifest() {
+    local contents
+    diagnostic_records=
+    [ -f "${list:-}" ] && [ ! -L "$list" ] && [ -r "$list" ] &&
+        [ "$(cd -P "${list%/*}" && pwd -P)" = "$(cd -P "$HOME" && pwd -P)/.local/state/shh" ] ||
+        return 2
+    # Make NUL bytes visible to awk and preserve trailing blank lines.
+    contents=$(diagnostic_read "$list" tr '\000' '\177' && printf .) || return 2
+    diagnostic_records=$(printf '%s' "${contents%.}" | LC_ALL=C awk -F '\t' '
+        NF!=2 || $1 ~ /[[:cntrl:]]/ || $2 ~ /[[:cntrl:]]/ ||
+            index($2,ENVIRON["HOME"] "/")!=1 || $2 ~ /(^|\/)[.][.]?(\/|$)|\/\/|\/$/ ||
+            !($1 ~ /^\// || (length($1)==64 && $1 ~ /^[a-f0-9]+$/)) { invalid=1 }
+        $2==ENVIRON["HOME"] "/.local/state/shh" || index($2,ENVIRON["HOME"] "/.local/state/shh/")==1 ||
+            seen[$2]++ { invalid=1 }
+        { print }
+        END { if (!NR || invalid) exit 1 }') || { diagnostic_records=; return 2; }
+} 2>/dev/null
+
+# A missing component or a non-directory ancestor breaks the target path.
+diagnostic_lookup() {
+    local path=$1 hops=${2:-0} target rc name
+    [ "$hops" -lt 40 ] || return 2
+    [ ! -e "$path" ] || return 0
+    # Do not mistake Linux path length limits for a missing object.
+    [ "${#path}" -lt 4096 ] || return 2
+    if [ -L "$path" ]; then
+        target=$(readlink -n "$path" && printf .) || return 2
+        target=${target%.}
+        case "$target" in /*) ;; *) target=${path%/*}/$target ;; esac
+        diagnostic_lookup "$target" "$((hops + 1))"
+        return $?
+    fi
+    while [ "$path" != / ]; do
+        name=${path##*/}
+        [ "${#name}" -le 255 ] || return 2
+        path=${path%/*}
+        path=${path:-/}
+        if [ -d "$path" ]; then
+            [ -x "$path" ] || return 2
+            return 1
+        fi
+        [ ! -e "$path" ] || return 1
+        if [ -L "$path" ]; then
+            rc=0
+            diagnostic_lookup "$path" "$hops" || rc=$?
+            [ "$rc" != 1 ] || return 1
+            return 2
+        fi
+    done
+    return 2
+}
+
+# Set diagnostic_state, diagnostic_key and diagnostic_dst without printing.
+# Return 0 for present, 1 for absent, dangling or mismatch, 2 for unknown.
+diagnostic_file() {
+    local LC_ALL=C key=${1:-} dst=${2:-} target sum rc
+    diagnostic_key=$key
+    diagnostic_dst=$dst
+    diagnostic_state=unknown
+    case "$dst" in *[[:cntrl:]]*) return 2 ;; /*) ;; *) return 2 ;; esac
+    case "$key" in
+        *[[:cntrl:]]*) return 2 ;;
+        /*) ;;
+        ''|*[!0123456789abcdef]*) return 2 ;;
+        *) [ "${#key}" = 64 ] || return 2 ;;
+    esac
+
+    if [ -L "$dst" ]; then
+        rc=0
+        diagnostic_lookup "$dst" || rc=$?
+        case "$rc" in
+            1) diagnostic_state=dangling; return 1 ;;
+            2) return 2 ;;
+        esac
+        target=$(readlink -n "$dst" && printf .) || return 2
+        if [ "${key#/}" != "$key" ] && [ "$target" = "$key." ] && [ -f "$dst" ]; then
+            [ -r "$dst" ] || return 2
+            diagnostic_state=present
+            return 0
+        fi
+    elif [ -f "$dst" ]; then
+        case "$key" in
+            /*) ;;
+            *) sum=$(diagnostic_read "$dst" sha256sum) || return 2
+               if [ "${sum%% *}" = "$key" ]; then
+                   diagnostic_state=present
+                   return 0
+               fi ;;
+        esac
+    elif [ ! -e "$dst" ]; then
+        rc=0
+        diagnostic_lookup "$dst" || rc=$?
+        [ "$rc" = 1 ] || return 2
+        diagnostic_state=absent
+        return 1
+    fi
+    diagnostic_state=mismatch
+    return 1
+} 2>/dev/null
+
+# Doctor counts missing files and dangling links as problems.
 check_files() {
     step "files"
 
     [ -f "$list" ] || { bad "no $list (sh lib/link.sh)"; return 0; }
-    local k dst n=0 found=0
-    while IFS="$tab" read -r k dst || [ -n "$k$dst" ]; do
+    local key dst n=0 incomplete=0
+    local diagnostic_state diagnostic_key diagnostic_dst diagnostic_records
+    if ! diagnostic_manifest; then
+        bad "UNAVAILABLE: invalid or unreadable installation manifest"
+        return 0
+    fi
+    while IFS="$tab" read -r key dst; do
+        diagnostic_file "$key" "$dst" || :
         n=$((n + 1))
-        [ -e "$dst" ] || { bad "missing: $dst (sh lib/link.sh)"; found=1; }
-    done <"$list"
-    [ "$found" = 1 ] || ok "all $n files in place"
+        case "$diagnostic_state" in
+            absent|dangling) bad "missing: $dst (sh lib/link.sh)"; incomplete=1 ;;
+            mismatch) warn "differs from installation: $dst" ;;
+            unknown) warn "UNAVAILABLE: cannot check $dst"; incomplete=1 ;;
+        esac
+    done <<EOF
+$diagnostic_records
+EOF
+    [ "$incomplete" = 1 ] || ok "all $n files in place"
 }
 
 # Check what sway needs without elogind.
