@@ -28,44 +28,85 @@ wifi_devices() {
     done
 }
 
-# Print the network we are connected to.
+# Print the connected SSID, or an empty result only when disconnected.
 current() {
-    iwctl station "$dev" show | plain |
-        sed -n 's/^ *Connected network  *\(.*[^ ]\) *$/\1/p'
+    local status
+    status=$(iwctl station "$dev" show 2>/dev/null) || return 1
+    printf '%s\n' "$status" | plain | awk '
+        /^ +State  / { state = $2 }
+        /^ +Connected network  / {
+            sub(/^ +Connected network  +/, "")
+            sub(/ +$/, "")
+            name = $0
+        }
+        END {
+            if (state == "connected" && name !~ /[[:cntrl:]]/ && name != "") print name
+            else if (state != "disconnected") exit 1
+        }'
 }
 
-# Print the available networks as "name<TAB>bars  security  name".
+# Print available networks as "name<TAB>type<TAB>state<TAB>label".
 #
 # The columns are cut by the header, so names with spaces work. The
 # signal is 4 stars, the weak part gray.
 networks() {
-    iwctl station "$dev" get-networks | awk '
+    local available
+    available=$(iwctl station "$dev" get-networks 2>/dev/null) || return 0
+    printf '%s\n' "$available" | awk '
         BEGIN { split("▂ ▄ ▆ █", bar, " ") }
         { p = $0; gsub(/\033\[[0-9;]*m/, "", p) }
-        p ~ /Network name/ { sec = index(p, "Security"); sig = index(p, "Signal"); next }
-        !sec || p ~ /^-+$/ || p ~ /^ *$/ { next }
+        p ~ /^ +Network name +Security +Signal/ { start = index(p, "Network name"); next }
+        !start || !match(p, /  +(psk|open|8021x|wep \(unsupported\))  +[ *0-9-]*$/) { next }
         {
-            name = substr(p, 1, sec - 1); now = (name ~ />/)
-            sub(/^[ >]+/, "", name); sub(/ +$/, "", name)
-            security = substr(p, sec, sig - sec); gsub(/ /, "", security)
-            stars = substr(p, sig); total = gsub(/\*/, "", stars)
+            name = substr(p, start, RSTART - start)
+            now = substr(p, 1, start - 1) ~ />/
+            if (name == "" || name ~ /[[:cntrl:]]/) next
+            split(substr(p, RSTART), fields, " ")
+            security = fields[1]
+            stars = substr(p, RSTART); total = gsub(/\*/, "", stars)
             gray = 0
             if (match($0, /\033\[1;90m\*+/)) { g = substr($0, RSTART, RLENGTH); gray = gsub(/\*/, "", g) }
             # A bar per bright star. No substr: it cuts UTF-8 by bytes.
             bars = ""
             for (i = 1; i <= 4; i++) bars = bars (i <= total - gray ? bar[i] : " ")
-            printf "%s\t%s  %-6s %s%s\n", name, bars, security, name, (now ? "  (now)" : "")
+            printf "%s\t%s\t%s\t%s  %-6s %s%s\n", name, security,
+                (now ? "now" : "seen"), bars, security, name, (now ? "  (now)" : "")
         }'
 }
 
-# Print the saved networks, one name per line (the column "Name" up to
-# "Security").
+# Match the fields on the right so multibyte SSIDs do not shift the split.
 known() {
-    iwctl known-networks list | awk '
-        { p = $0; gsub(/\033\[[0-9;]*m/, "", p) }
-        p ~ /^ *Name / { sec = index(p, "Security"); next }
-        !sec || p ~ /^-+$/ || p ~ /^ *$/ { next }
-        { name = substr(p, 1, sec - 1); sub(/^ +/, "", name); sub(/ +$/, "", name); print name }'
+    local saved
+    saved=$(LC_TIME=C iwctl known-networks list 2>/dev/null) || return 1
+    printf '%s\n' "$saved" | plain | awk '
+        /^ +Name +Security +Hidden +Last connected/ { start = index($0, "Name"); next }
+        !start || /^ *(-+)? *$/ { next }
+        !match($0, /  +(psk|open|8021x)  +((yes|no) +)?(-|[A-Za-z]+ +[0-9]+, +[0-9]+:[0-9]+ +[AP]M) *$/) { exit 1 }
+        {
+            name = substr($0, start, RSTART - start)
+            if (name == "" || name ~ /[[:cntrl:]]/) next
+            split(substr($0, RSTART), fields, " ")
+            printf "%s\t%s\t%s.%s\n", fields[1], name, name, fields[1]
+        }
+        END { if (!start) exit 1 }'
+}
+
+# The station status alone cannot distinguish open and secured namesakes.
+active_type() {
+    networks | SSID="$1" awk -F '\t' '
+        ($1 "") == (ENVIRON["SSID"] "") && $3 == "now" { print $2 }'
+}
+
+wait_connected() {
+    local attempts=5
+    while [ "$attempts" -gt 0 ]; do
+        if [ "$(current || true)" = "$1" ] && [ "$(active_type "$1")" = "$2" ]; then
+            return 0
+        fi
+        attempts=$((attempts - 1))
+        if [ "$attempts" -gt 0 ]; then sleep 1; fi
+    done
+    return 1
 }
 
 scan() {
@@ -76,38 +117,123 @@ scan() {
 # Pick a network and connect. iwd asks for the password itself. Esc goes
 # back.
 available_menu() {
-    local pick
+    local pick ssid type tab
+    tab=$(printf '\t')
     scan
     while :; do
-        pick=$({ printf 'rescan\tRescan\n'; networks; } |
+        pick=$({ printf 'Rescan\n'; networks; } |
             menu --header="$dev: $(current || true)$gap" \
-                --delimiter='\t' --with-nth=2 | cut -f1) || return 0
+                --delimiter='\t' --with-nth=-1) || return 0
         case "$pick" in
             '')     return 0 ;;
-            rescan) scan ;;
+            Rescan) scan ;;
             *)
-                if iwctl station "$dev" connect "$pick"; then
-                    ~/.local/bin/notify -a wifi 'wifi connected' "$pick" || true
+                IFS="$tab" read -r ssid type _ <<EOF
+$pick
+EOF
+                [ -n "$type" ] || continue
+                if iwctl -- station "$dev" connect "$ssid" "$type" && wait_connected "$ssid" "$type"; then
+                    ~/.local/bin/notify -a wifi 'wifi connected' "$ssid" || true
                     exit 0
                 fi
-                ~/.local/bin/notify -a wifi 'wifi: could not connect' "$pick" || true
+                ~/.local/bin/notify -a wifi 'wifi: could not connect' "$ssid" || true
                 echo 'could not connect, press Enter'
-                read -r _
+                read -r _ || return 0
                 ;;
         esac
     done
 }
 
-# Forget a saved network (its password too). Esc goes back.
+iwd_connect_known() {
+    local previous previous_type after
+    previous=$(current || true)
+    previous_type=''
+    if [ -n "$previous" ]; then previous_type=$(active_type "$previous"); fi
+    if iwctl --dont-ask -- station "$dev" connect "$1" "$2" >/dev/null 2>&1 &&
+        wait_connected "$1" "$2"; then
+        note="Connected to $1"
+        return
+    fi
+    note="Could not connect to $1"
+    # Leave any live link alone, including one established during the attempt.
+    if [ -n "$previous_type" ] && after=$(current) && [ -z "$after" ] &&
+        printf '%s\n' "$rows" | cut -f3 | grep -Fxq -- "$previous.$previous_type" &&
+        iwctl --dont-ask -- station "$dev" connect "$previous" "$previous_type" >/dev/null 2>&1 &&
+        wait_connected "$previous" "$previous_type"; then
+        note="$note. Reconnected to $previous"
+    fi
+}
+
+# Keep the native profile identifier separate from its display label.
 known_menu() {
-    local pick
+    local rows seen now choices pick type ssid file tab action
+    tab=$(printf '\t')
     while :; do
-        pick=$(known | menu --header="Enter: forget$gap") || return 0
-        if iwctl known-networks "$pick" forget; then
-            ~/.local/bin/notify -a wifi 'wifi: forgot' "$pick" || true
+        if [ "$distro" = kiss ]; then
+            rows=$(eiwd_list) || { note='Could not list profiles'; return; }
+            now=$(eiwd_current || true)
+            seen=''
         else
-            ~/.local/bin/notify -a wifi 'wifi: could not forget' "$pick" || true
+            rows=$(known) || { note='Could not list profiles'; return; }
+            now=$(current || true)
+            seen=$(networks)
         fi
+        [ -n "$rows" ] || { note=${note:-'No saved networks'}; return; }
+        choices=$(printf '%s\n' "$seen" "$rows" | WIFI_NOW="$now" awk -F '\t' '
+            BEGIN { now = ENVIRON["WIFI_NOW"] }
+            NF == 4 { cache[$1, $2] = $3; scanned[$1]++; next }
+            NF == 3 { row[++count] = $0; ids[$3]++; names[$2]++ }
+            END {
+                for (i = 1; i <= count; i++) {
+                    split(row[i], fields, "\t")
+                    type = fields[1]; name = fields[2]; id = fields[3]
+                    if (ids[id] > 1) continue
+                    state = cache[name, type]
+                    label = ""
+                    if ((name "") == (now "") && (state == "now" || (!scanned[name] && names[name] == 1)))
+                        label = "  (now)"
+                    else if (state != "") label = "  (seen)"
+                    printf "%s\t%s [%s]%s\n", row[i], name, type, label
+                }
+            }')
+        pick=$(printf 'Back\n%s\n' "$choices" |
+            menu --header="Known networks${note:+
+$note}$gap" --delimiter='\t' --with-nth=-1) || return 0
+        [ "$pick" != Back ] || return 0
+        case "$pick" in *"
+"*) continue ;; esac
+        IFS="$tab" read -r type ssid file _ <<EOF
+$pick
+EOF
+        [ -n "$file" ] || continue
+        printf '%s\n' "$rows" | grep -Fxq -- "$type$tab$ssid$tab$file" || continue
+        action=$(printf '%s\n' Connect Forget Back |
+            menu --header="$ssid [$type]$gap") || continue
+        case "$action" in
+            Connect)
+                if [ "$distro" = kiss ]; then eiwd_connect "$file" "$ssid"
+                else iwd_connect_known "$ssid" "$type"; fi
+                ;;
+            Forget)
+                action=$(printf '%s\n' Back Forget |
+                    menu --header="Forget $ssid [$type] and its saved credentials?
+This may disconnect Wi-Fi.$gap") || continue
+                [ "$action" = Forget ] || continue
+                note="Could not forget $ssid"
+                if [ "$distro" = kiss ]; then
+                    case "$file" in
+                        */*) ;;
+                        *.psk|*.open|*.8021x)
+                            if sudo rm "$profiles/$file"; then note="Forgot $ssid"; fi ;;
+                    esac
+                elif iwctl -- known-networks "$file" forget >/dev/null; then
+                    rows=$(known) || continue
+                    if ! printf '%s\n' "$rows" | cut -f3 | grep -Fxq -- "$file"; then
+                        note="Forgot $ssid"
+                    fi
+                fi
+                ;;
+        esac
     done
 }
 
@@ -179,25 +305,58 @@ eiwd_add() {
     fi
 }
 
-eiwd_known() {
-    local names file
-    # Only filenames leave the root-owned directory, never the credentials.
+eiwd_list() {
+    local names
+    # Keep filenames as deletion keys. Never open a profile or split a filename.
     names=$(sudo find "$profiles" -maxdepth 1 -type f \
-        \( -name '*.psk' -o -name '*.open' -o -name '*.8021x' \)) ||
-        { note='Could not list profiles'; return; }
-    [ -n "$names" ] || { note='No saved networks'; return; }
-    file=$(printf '%s\n' "$names" | sed 's|.*/||' | sort |
-        menu --header="Enter: forget profile$gap") || return 0
-    case "$file" in
-        */*) return 1 ;;
-        *.psk|*.open|*.8021x)
-            if sudo rm "$profiles/$file"; then note='Profile forgotten'; else note='Could not forget profile'; fi ;;
-    esac
+        ! -name '*[!a-zA-Z0-9_ =.-]*' \( -name '*.psk' -o -name '*.open' -o -name '*.8021x' \)) || return 1
+    printf '%s\n' "$names" | LC_ALL=C sort | LC_ALL=C awk '
+        BEGIN { hex = "0123456789abcdef" }
+        {
+            sub(/^.*\//, "")
+            name = $0
+            sub(/\.[^.]+$/, "", name)
+            if (name ~ /^=[[:xdigit:]]+$/) {
+                if (length(name) > 65 || length(name) % 2 == 0) next
+                value = tolower(name)
+                name = ""
+                for (i = 2; i < length(value); i += 2) {
+                    high = index(hex, substr(value, i, 1)) - 1
+                    byte = high * 16 + index(hex, substr(value, i + 1, 1)) - 1
+                    if (byte < 32 || byte == 127) next
+                    name = name sprintf("%c", byte)
+                }
+            } else if (name !~ /^[-_a-zA-Z0-9 ]+$/ || length(name) > 32) next
+            type = $0
+            sub(/^.*\./, "", type)
+            printf "%s\t%s\t%s\n", type, name, $0
+        }'
+}
+
+eiwd_current() {
+    local link ssid
+    [ -n "$dev" ] || return 0
+    if link=$(LC_ALL=C iw dev "$dev" link 2>/dev/null); then
+        case "$link" in
+            'Connected to '*)
+                # iw escapes backslashes and non-printable bytes as \xNN.
+                ssid=$(printf '%s\n' "$link" | sed -n 's/^[[:space:]]*SSID: //p')
+                printf '%b' "$ssid" ;;
+        esac
+    elif [ "$show_ssid" = 1 ]; then
+        fastfetch --config none -s Wifi --format json 2>/dev/null |
+            jq -r --arg dev "$dev" '.[] | .result[]? | select(.inf.description == $dev) | .conn.ssid // empty' 2>/dev/null || true
+    fi
+}
+
+eiwd_connect() {
+    # EIWD has no selector. Hiding profiles needs crash-safe recovery before iwd starts.
+    note='Switching blocked: no safe EIWD profile recovery'
 }
 
 # Keep the service switch available even when eiwd has removed its interface.
 eiwd_menu() {
-    local profiles=/var/lib/iwd state action cmd show_ssid=0
+    local profiles=/var/lib/iwd state action cmd show_ssid=0 dev
     if command -v fastfetch >/dev/null && part_on fastfetch ''; then show_ssid=1; fi
     while :; do
         if svc_check eiwd >/dev/null; then
@@ -215,7 +374,14 @@ $note}$gap"
         note=''
         case "$pick" in
             'Add network >')    pos=1; eiwd_add ;;
-            'Known networks >') pos=2; eiwd_known ;;
+            'Known networks >')
+                pos=2
+                dev=$(wifi_devices)
+                case "$dev" in
+                    *"
+"*) dev=$(printf '%s\n' "$dev" | menu --header="Wifi device$gap") || continue ;;
+                esac
+                known_menu ;;
             'Check internet')   pos=3; check_internet ;;
             "$action")          pos=4; svc_ctl "$cmd" eiwd || note='Could not change wifi state' ;;
         esac
