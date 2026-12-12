@@ -22,6 +22,7 @@ usage() {
                 report 'print a diagnostic summary for manual review' \
                 debloater 'review cleanup candidates' \
                 doctor 'choose a diagnostic mode' \
+                fix 'preview targeted fixes' \
                 color 'replace a color in installed configs' \
                 uninstall 'remove managed files and restore backups' \
                 help 'show this help'
@@ -43,6 +44,12 @@ usage() {
         report) echo 'usage: shh report'
             echo 'Print a diagnostic summary. Review it before sharing.'
             example='shh report > report.txt' ;;
+        fix) echo 'usage: shh fix [--list | --check [ID] | --history]'
+            printf '%s\n' 'Open the read-only menu in a terminal. No fixes are applied.' \
+                '  --list        List fixes and availability.' \
+                '  --check [ID]  Preview one or both fixes (fastfetch.logo, yazi.theme).' \
+                '  --history     Show fix history. Previewing creates no entries.'
+            example='shh fix --check fastfetch.logo' ;;
         debloater) echo 'usage: shh debloater [OPTION]'
             printf '%s\n' 'Review cleanup candidates. Choose at most one mode.' \
                 '  --scan        Scan enabled categories and show a brief summary.' \
@@ -97,6 +104,24 @@ esac
 if [ "$#" = 2 ] && [ -n "$1" ] && [ "$2" = --help ] && usage "$1"; then exit 0; fi
 
 if [ "${1:-}" = color ] && [ "$#" != 3 ]; then usage color >&2; exit 1; fi
+
+fix_environment() {
+    PATH=/usr/bin:/bin:/usr/sbin:/sbin
+    export PATH LC_ALL=C
+    unset CDPATH
+}
+
+if [ "${1:-}" = fix ]; then
+    case "$#:${2:-}:${3:-}" in
+        1::) [ -t 0 ] && [ -t 1 ] && [ -t 2 ] && [ "${TERM:-dumb}" != dumb ] ||
+                 { usage fix; exit 0; }
+             # fzf defaults can write history or run commands on selection.
+             unset FZF_DEFAULT_OPTS FZF_DEFAULT_OPTS_FILE ;;
+        2:--list:|2:--history:|2:--check:|3:--check:fastfetch.logo|3:--check:yazi.theme) ;;
+        *) usage fix >&2; exit 2 ;;
+    esac
+    fix_environment
+fi
 
 if [ "${1:-}" = debloater ]; then
     # Keep the search order as data. Run probes from system directories.
@@ -192,7 +217,7 @@ if [ "$from_repo" = 1 ]; then hardware_script="$repo/scripts/hardware"; else har
 
 # Load pkg_*, svc_check and seat_groups. When the file is missing, only
 # doctor and the install of fzf need it.
-case "${1:-}" in doctor|report|debloater) ;; *) [ ! -f "$distro_file" ] || . "$distro_file" ;; esac
+case "${1:-}" in doctor|report|debloater|fix) ;; *) [ ! -f "$distro_file" ] || . "$distro_file" ;; esac
 
 # Copies or links now: link.sh keeps what is installed.
 if [ -L "$HOME/.local/share/shh/lib.sh" ]; then mode_now=link; else mode_now=copy; fi
@@ -227,7 +252,7 @@ check_tools_enabled() {
 load_module() {
     local module="$share/tools/$1.sh" key='' header lookup
     case "$1" in
-        diagnostics|debloater) check_tools_enabled ;;
+        diagnostics|debloater|fix) check_tools_enabled ;;
         tui|config|components|update) ;;
         *) tools_error 'unknown module' ;;
     esac
@@ -241,6 +266,7 @@ load_module() {
         lookup=$module
         if [ -n "$legacy_root" ]; then
             case "$1" in
+                fix) tools_error 'fix requires an updated installation' ;;
                 diagnostics|debloater) module="$share/$1.sh"; lookup=$module ;;
                 *) lookup="$HOME/.local/bin/shh"; module="$legacy_root/tools/$1.sh" ;;
             esac
@@ -256,9 +282,9 @@ load_module() {
         [ -n "$key" ] || tools_error 'enabled but not installed; apply shh update'
     fi
     [ -f "$module" ] && [ -r "$module" ] || tools_error 'module unavailable; apply shh update'
-    # Pin the inode so a concurrent linker rename cannot switch the file after verification.
+    # Pin the inode in this shell, including the subshell for Doctor hints.
     exec 7<"$module"
-    local pinned=/proc/$$/fd/7
+    local pinned=/proc/self/fd/7
     [ -f "$pinned" ] || tools_error 'cannot open tools module'
     if [ "$from_repo" = 0 ]; then
         if [ "$lookup" = "$HOME/.local/bin/shh" ]; then
@@ -292,6 +318,13 @@ verify_installed_module() {
     esac
 }
 
+load_fix() {
+    load_module fix
+    load_module update
+    command -v diagnostic_manifest >/dev/null && command -v diagnostic_file >/dev/null ||
+        tools_error 'fix requires updated diagnostics'
+}
+
 if [ "${1:-}" = report ]; then
     load_module diagnostics
     exec 8>&-
@@ -318,8 +351,14 @@ case "${1:-}" in
     doctor)         load_module diagnostics
                     if [ "$diagnostic_action" = usage ]; then usage doctor; exit 0; fi
                     [ ! -f "$distro_file" ] || . "$distro_file"
-                    [ "$diagnostic_action" != doctor ] || load_module components
-                    "$diagnostic_action" ${3:+"$3"} ;;
+                    if [ "$diagnostic_action" = doctor ]; then
+                        load_module components
+                        doctor hints
+                    else "$diagnostic_action" ${3:+"$3"}; fi ;;
+    fix)            load_module diagnostics
+                    load_fix
+                    [ "$#" != 1 ] || load_module tui
+                    shift; fix_main "$@" ;;
     debloater)      load_module debloater
                     [ ! -f "$distro_file" ] || . "$distro_file"
                     # API 1 modules also serve older linked entry points.

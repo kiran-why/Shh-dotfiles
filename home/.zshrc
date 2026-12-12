@@ -52,11 +52,16 @@ zstyle ':completion:*' matcher-list 'm:{a-z}={A-Za-z}'
 
 _shh() {
     if (( CURRENT == 2 )); then
-        compadd config update diff report debloater doctor color uninstall help
+        compadd config update diff report debloater doctor fix color uninstall help
         return
     fi
 
     case $words[2] in
+        fix)
+            if (( CURRENT == 4 && $#words == 4 )) && [[ $words[3] == --check ]]; then
+                compadd fastfetch.logo yazi.theme
+                return
+            fi ;;
         doctor)
             if (( CURRENT == 3 && $#words == 4 )) && [[ $words[4] == --online ]]; then
                 compadd -- --network
@@ -82,6 +87,7 @@ _shh() {
     (( CURRENT == 3 && $#words == 3 )) || return 1
     case $words[2] in
         update|uninstall) compadd -- --check --help ;;
+        fix) compadd -- --list --check --history --help ;;
         doctor) compadd -- --config --graphics --audio --network --performance --build --help ;;
         debloater) compadd -- --scan --list --build --packages --duplicates --cache --history --quarantine --check --clean --restore --purge --remove-packages --help ;;
         config|diff|report|help) compadd -- --help ;;

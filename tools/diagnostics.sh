@@ -153,7 +153,7 @@ check_files() {
     step "files"
 
     [ -f "$list" ] || { bad "no $list (sh lib/link.sh)"; return 0; }
-    local key dst n=0 incomplete=0
+    local key dst n=0 incomplete=0 missing=0
     local diagnostic_state diagnostic_key diagnostic_dst diagnostic_records
     if ! diagnostic_manifest; then
         bad "UNAVAILABLE: invalid or unreadable installation manifest"
@@ -163,7 +163,8 @@ check_files() {
         diagnostic_file "$key" "$dst" || :
         n=$((n + 1))
         case "$diagnostic_state" in
-            absent|dangling) bad "missing: $dst (sh lib/link.sh)"; incomplete=1 ;;
+            absent|dangling) bad "missing: $dst (sh lib/link.sh)"; incomplete=1
+                [ "$diagnostic_state" != absent ] || missing=1 ;;
             mismatch) warn "differs from installation: $dst" ;;
             unknown) warn "UNAVAILABLE: cannot check $dst"; incomplete=1 ;;
         esac
@@ -171,6 +172,10 @@ check_files() {
 $diagnostic_records
 EOF
     [ "$incomplete" = 1 ] || ok "all $n files in place"
+    # Optional modules may still be missing after a checkout update.
+    if [ "$missing" = 1 ] && [ "${1:-}" = hints ]; then
+        (fix_environment && load_fix && fix_hints) 2>/dev/null || :
+    fi
 }
 
 # Check what sway needs without elogind.
@@ -207,7 +212,7 @@ check_session() {
 doctor() {
     [ -f "$distro_file" ] || error "not found: $distro_file (sh lib/link.sh)"
     check_services
-    check_files
+    check_files "$@"
     check_packages
     check_session
 

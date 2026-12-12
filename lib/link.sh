@@ -465,7 +465,7 @@ install_all() {
     off_files=" $(off_items "$components" 3 | tr '\n' ' ') ${distro_skip:-} "
 
     local f k dst first_wall=0
-    local cli_modules='tui config components update diagnostics debloater' header
+    local cli_modules='tui config components update diagnostics debloater fix' header
     [ -f "$dots_path/tools/shh" ] && [ ! -L "$dots_path/tools/shh" ] &&
         [ -x "$dots_path/tools/shh" ] && sh -n "$dots_path/tools/shh" || error "invalid CLI entry point"
     for f in $cli_modules; do
@@ -611,7 +611,7 @@ if exists "$state/cli-pending"; then
     [ -f "$state/cli-pending" ] && [ ! -L "$state/cli-pending" ] &&
         IFS="$tab" read -r dst k pending <"$state/cli-pending" || error "invalid CLI checkpoint"
     case "$dst" in
-        "$bin_dir/shh"|"$share_dir/tools/"config.sh|"$share_dir/tools/"tui.sh|"$share_dir/tools/"components.sh|"$share_dir/tools/"update.sh|"$share_dir/tools/"diagnostics.sh|"$share_dir/tools/"debloater.sh) ;;
+        "$bin_dir/shh"|"$share_dir/tools/"config.sh|"$share_dir/tools/"tui.sh|"$share_dir/tools/"components.sh|"$share_dir/tools/"update.sh|"$share_dir/tools/"diagnostics.sh|"$share_dir/tools/"debloater.sh|"$share_dir/tools/"fix.sh) ;;
         *) error "invalid CLI checkpoint destination" ;;
     esac
     [ "${pending%/*}" = "${dst%/*}" ] || error "invalid staging directory"

@@ -135,7 +135,7 @@ group_lines() {
     local name default
     group "$tab_group" | while IFS='|' read -r name default; do
         case "$name" in
-            shh_tools) yes_no "$name" 'Diagnostics, reports and debloater' yes 'Shhware Tools' ;;
+            shh_tools) yes_no "$name" 'Diagnostics, reports, fix previews and debloater' yes 'Shhware Tools' ;;
             *) yes_no "$name" '' "${default:-yes}" ;;
         esac
     done
