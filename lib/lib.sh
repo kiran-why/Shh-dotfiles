@@ -74,10 +74,9 @@ shh_safe_directory() (
     done
 )
 
-# Keep the lock in a waiting shell. Only quarantine operations inherit the fd.
-shh_with_operation_lock() (
-    local uid dir lock entry saved_umask lock_mode=exclusive
-    case "$1" in --shared|--worker) lock_mode=${1#--}; shift ;; esac
+# Hold fd 9 in the calling shell until it exits.
+shh_acquire_operation_lock() {
+    local uid dir lock entry saved_umask lock_mode=$1
     uid=$(id -u) && [ "$uid" != 0 ] || error 'Operation lock requires an unprivileged user'
     command -v flock >/dev/null || error 'Operation blocked: flock is unavailable'
     dir=$HOME
@@ -108,6 +107,12 @@ shh_with_operation_lock() (
     [ -f "$lock" ] && [ ! -L "$lock" ] &&
         [ "$(stat -Lc '%u:%a:%h:%d:%i' /proc/self/fd/9)" = "$uid:600:1:$(stat -c '%d:%i' "$lock")" ] ||
         error "Operation lock changed: $lock"
+}
+
+shh_with_operation_lock() (
+    local lock_mode=exclusive
+    case "$1" in --shared|--worker) lock_mode=${1#--}; shift ;; esac
+    shh_acquire_operation_lock "$lock_mode"
     trap 'exit 129' HUP
     trap 'exit 130' INT
     trap 'exit 143' TERM

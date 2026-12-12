@@ -24,16 +24,23 @@ fix_regular_file() {
 }
 
 fix_idle() {
-    if [ -e "$1/.link-lock" ] || [ -L "$1/.link-lock" ]; then
+    local lock="$1/.link-lock"
+    if [ -n "${fix_lock_identity:-}" ]; then
+        [ -d "$lock" ] && [ ! -L "$lock" ] &&
+            [ "$(stat -c '%d:%i:%u:%a' "$lock")" = "$fix_lock_identity" ] ||
+            { fix_block 'The fix lost its link lock.'; return 1; }
+    elif [ -e "$lock" ] || [ -L "$lock" ]; then
         fix_block 'A link operation is active or was interrupted.'
-    elif [ -e "$1/cli-pending" ] || [ -L "$1/cli-pending" ]; then
+        return 1
+    fi
+    if [ -e "$1/cli-pending" ] || [ -L "$1/cli-pending" ]; then
         fix_block 'A CLI installation is pending.'
     fi
 }
 
 fix_component() {
     local uid="$1" table="$components_file" checkout row group default config_dir="${shh_config%/*}"
-    local snapshot='' choice del
+    local snapshot='' table_snapshot parser choice del
     case "$distro" in kiss|artix|void) ;; *) fix_block 'Unsupported distribution.'; return 1 ;; esac
 
     if [ -L "$table" ]; then
@@ -46,8 +53,7 @@ fix_component() {
         table="$checkout/components/${distro}_components.txt"
     fi
 
-    fix_regular_file "$table" "$uid" &&
-        row=$(diagnostic_read "$table" awk -F '|' -v part="$fix_part" -v src="config/$fix_relative" '
+    parser='
             $1 == part {
                 count++
                 if (NF != 6 || $0 ~ /[[:cntrl:]]/) exit 1
@@ -56,8 +62,29 @@ fix_component() {
                     if (src == paths[i] || index(src, paths[i] "/") == 1) enabled = 1
                 print $5 "|" $6
             }
-            END { if (count != 1 || !enabled) exit 1 }') ||
+            END { if (count != 1 || !enabled) exit 1 }'
+    fix_regular_file "$table" "$uid" ||
         { fix_block 'The component table is invalid or unavailable.'; return 1; }
+    del=$(printf '\177')
+    if [ "$fix_apply_plan" = 1 ]; then
+        fix_table_identity=$(stat -c '%d:%i:%u:%a' "$table") &&
+            table_snapshot=$(diagnostic_read "$table" tr '\000' '\177' && printf .) &&
+            fix_regular_file "$table" "$uid" &&
+            [ "$(stat -c '%d:%i:%u:%a' "$table")" = "$fix_table_identity" ] ||
+            { fix_block 'The component table changed or is unavailable.'; return 1; }
+        case "$table_snapshot" in
+            *"$del"*) fix_block 'The component table is invalid.'; return 1 ;;
+        esac
+        table_snapshot=${table_snapshot%.}
+        fix_table_sum=$(printf '%s' "$table_snapshot" | sha256sum) ||
+            { fix_block 'The component table checksum is unavailable.'; return 1; }
+        row=$(printf '%s' "$table_snapshot" |
+            awk -F '|' -v part="$fix_part" -v src="config/$fix_relative" "$parser") ||
+            { fix_block 'The component table is invalid.'; return 1; }
+    else
+        row=$(diagnostic_read "$table" awk -F '|' -v part="$fix_part" -v src="config/$fix_relative" "$parser") ||
+            { fix_block 'The component table is invalid or unavailable.'; return 1; }
+    fi
     group=${row%|*}
     default=${row#*|}
 
@@ -66,14 +93,32 @@ fix_component() {
             { fix_block 'The component selection path is unsafe.'; return 1; }
     fi
     if [ -e "$shh_config" ] || [ -L "$shh_config" ]; then
-        fix_regular_file "$shh_config" "$uid" &&
-            snapshot=$(diagnostic_read "$shh_config" tr '\000' '\177' && printf .) ||
+        fix_regular_file "$shh_config" "$uid" ||
+            { fix_block 'The component selection is unavailable.'; return 1; }
+        if [ "$fix_apply_plan" = 1 ]; then
+            fix_selection_identity=$(stat -c '%d:%i:%u:%a' "$shh_config") ||
+                { fix_block 'The component selection is unavailable.'; return 1; }
+        fi
+        snapshot=$(diagnostic_read "$shh_config" tr '\000' '\177' && printf .) ||
             { fix_block 'The component selection is unavailable.'; return 1; }
         snapshot=${snapshot%.}
-        del=$(printf '\177')
         case "$snapshot" in
             *"$del"*) fix_block 'The component selection is invalid.'; return 1 ;;
         esac
+        if [ "$fix_apply_plan" = 1 ]; then
+            fix_regular_file "$shh_config" "$uid" &&
+                [ "$(stat -c '%d:%i:%u:%a' "$shh_config")" = "$fix_selection_identity" ] ||
+                { fix_block 'The component selection changed.'; return 1; }
+        fi
+    elif [ "$fix_apply_plan" = 1 ]; then
+        fix_selection_identity=missing
+    fi
+
+    if [ "$fix_apply_plan" = 1 ]; then
+        fix_selection_sum=$(printf '%s' "$snapshot" | sha256sum) ||
+            { fix_block 'The component selection checksum is unavailable.'; return 1; }
+        choice=$(printf '%s\n' "$snapshot" | shh_config=/proc/self/fd/0 setting shh_tools yes)
+        [ "$choice" = yes ] || { fix_block 'Shhware Tools is disabled.'; return 1; }
     fi
 
     # Read the same checked selection for validation and for 'part_on'.
@@ -91,7 +136,7 @@ fix_component() {
 }
 
 fix_plan() {
-    local LC_ALL=C uid state="${list%/*}" parent key checkout sum rc=0
+    local LC_ALL=C uid state="${list%/*}" parent key checkout sum rc=0 current_mode="$mode_now"
     local diagnostic_records diagnostic_key diagnostic_dst diagnostic_state
 
     fix_state=unknown fix_mode=unknown fix_action=none fix_reason=
@@ -105,7 +150,22 @@ fix_plan() {
     [ -x "$state" ] && fix_regular_file "$list" "$uid" ||
         { fix_block 'The installation manifest is unsafe or unavailable.'; return 1; }
     fix_idle "$state" || return 1
+    if [ "$fix_apply_plan" = 1 ]; then
+        [ "$uid" != 0 ] || { fix_block 'Fix requires an unprivileged user.'; return 1; }
+        if [ -L "$share/lib.sh" ]; then current_mode=link; else current_mode=copy; fi
+        [ "$mode_now" = copy ] && [ "$current_mode" = copy ] ||
+            { fix_block 'Apply supports copy installations only.'; return 1; }
+        fix_manifest_identity=$(stat -c '%d:%i:%u:%a' "$list") ||
+            { fix_block 'The installation manifest is unavailable.'; return 1; }
+    fi
     diagnostic_manifest || { fix_block 'The installation manifest is invalid or unreadable.'; return 1; }
+    if [ "$fix_apply_plan" = 1 ]; then
+        fix_regular_file "$list" "$uid" &&
+            [ "$(stat -c '%d:%i:%u:%a' "$list")" = "$fix_manifest_identity" ] ||
+            { fix_block 'The installation manifest changed.'; return 1; }
+        fix_manifest_sum=$(printf '%s\n' "$diagnostic_records" | sha256sum) ||
+            { fix_block 'The installation manifest checksum is unavailable.'; return 1; }
+    fi
 
     key=$(printf '%s\n' "$diagnostic_records" |
         SHH_FIX_TARGET="$fix_target" awk -F '\t' '$2 == ENVIRON["SHH_FIX_TARGET"] { print $1; exit }') ||
@@ -115,12 +175,16 @@ fix_plan() {
         /*) fix_mode=link; fix_action='Create missing symbolic link'; fix_recorded=$key ;;
         *) fix_mode=copy; fix_action='Create missing copy' ;;
     esac
-    [ "$fix_mode" = "$mode_now" ] ||
+    [ "$fix_mode" = "$current_mode" ] ||
         { fix_block 'The recorded mode differs from the current installation.'; return 1; }
 
     parent=${fix_target%/*}
     [ -x "$parent" ] && [ -w "$parent" ] && shh_safe_directory "$parent" "$uid" ||
         { fix_block 'Unsafe or unavailable target directory.'; return 1; }
+    if [ "$fix_apply_plan" = 1 ]; then
+        fix_parent_identity=$(stat -c '%d:%i:%u:%a' "$parent") ||
+            { fix_block 'The target directory identity is unavailable.'; return 1; }
+    fi
     diagnostic_file "$key" "$fix_target" || rc=$?
     fix_state=$diagnostic_state
     if [ -L "$fix_target" ]; then
@@ -157,19 +221,36 @@ fix_plan() {
         return 1
     fi
     [ -f "$checkout/tools/shh" ] && [ -f "$checkout/lib/link.sh" ] &&
-        fix_regular_file "$fix_source" "$uid" && sum=$(diagnostic_read "$fix_source" sha256sum) ||
+        fix_regular_file "$fix_source" "$uid" ||
+        { fix_block 'The source is unsafe or unavailable. Use a matching local checkout.'; return 1; }
+    if [ "$fix_apply_plan" = 1 ]; then
+        fix_source_identity=$(stat -c '%d:%i:%u:%a' "$fix_source") ||
+            { fix_block 'The source identity is unavailable.'; return 1; }
+    fi
+    sum=$(diagnostic_read "$fix_source" sha256sum) ||
         { fix_block 'The source is unsafe or unavailable. Use a matching local checkout.'; return 1; }
     fix_digest=${sum%% *}
     if [ "$fix_mode" = copy ] && [ "$fix_digest" != "$key" ]; then
         fix_block 'The source checksum differs from the installation manifest. Use a matching local checkout.'
         return 1
     fi
+    if [ "$fix_apply_plan" = 1 ]; then
+        fix_regular_file "$fix_source" "$uid" &&
+            [ "$(stat -c '%d:%i:%u:%a' "$fix_source")" = "$fix_source_identity" ] ||
+            { fix_block 'The source changed.'; return 1; }
+        shh_safe_directory "$parent" "$uid" &&
+            [ "$(stat -c '%d:%i:%u:%a' "$parent")" = "$fix_parent_identity" ] &&
+            [ ! -e "$fix_target" ] && [ ! -L "$fix_target" ] ||
+            { fix_block 'The target directory or target state changed.'; return 1; }
+        fix_uid=$uid
+        fix_key=$key
+    fi
     fix_idle "$state"
 }
 
 fix_view() {
     local view="$1" id="$2" status fix_part fix_relative fix_state fix_action fix_source fix_target
-    local fix_mode fix_reason fix_recorded fix_actual fix_digest
+    local fix_mode fix_reason fix_recorded fix_actual fix_digest fix_apply_plan=0 fix_lock_identity=
     fix_recipe "$id" || return 2
     if fix_plan; then
         status=applicable
@@ -204,12 +285,10 @@ fix_hints() {
     fix_catalog hint
 }
 
-fix_history() {
-    printf '%s\n' 'No fix history.'
-}
-
 fix_menu_lines() {
-    printf '%s\n' "available${tab}Available fixes >" "history${tab}History >" ":back${tab}Back"
+    printf '%s\n' "available${tab}Available fixes >" "history${tab}History >"
+    [ "$mode_now" != copy ] || printf '%s\n' "apply${tab}Apply missing copy >"
+    printf '%s\n' ":back${tab}Back"
 }
 
 fix_catalog_lines() {
@@ -221,6 +300,8 @@ fix_menu_act() {
     case "$1" in
         available) loop 'Available fixes' 'Enter: preview   Esc: back' fix_catalog_lines fix_menu_act; return ;;
         history) fix_history || return 1 ;;
+        apply) loop 'Apply missing copy' 'Enter: review   Esc: back' fix_apply_lines fix_menu_act; return ;;
+        apply:*) fix_apply "${1#apply:}" || : ;;
         *) fix_view check "$1" || return 1 ;;
     esac
     printf 'Press Enter to return. ' >&2
@@ -239,6 +320,7 @@ fix_main() {
             fix_view check "$2" || rc=$?
             if [ "$rc" = 2 ]; then usage fix >&2; fi
             return "$rc" ;;
+        2:--apply) fix_apply "$2" ;;
         *) usage fix >&2; return 2 ;;
     esac
 }

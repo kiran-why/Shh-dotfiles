@@ -58,7 +58,7 @@ _shh() {
 
     case $words[2] in
         fix)
-            if (( CURRENT == 4 && $#words == 4 )) && [[ $words[3] == --check ]]; then
+            if (( CURRENT == 4 && $#words == 4 )) && [[ $words[3] == --check || $words[3] == --apply ]]; then
                 compadd fastfetch.logo yazi.theme
                 return
             fi ;;
@@ -87,7 +87,7 @@ _shh() {
     (( CURRENT == 3 && $#words == 3 )) || return 1
     case $words[2] in
         update|uninstall) compadd -- --check --help ;;
-        fix) compadd -- --list --check --history --help ;;
+        fix) compadd -- --list --check --apply --history --help ;;
         doctor) compadd -- --config --graphics --audio --network --performance --build --help ;;
         debloater) compadd -- --scan --list --build --packages --duplicates --cache --history --quarantine --check --clean --restore --purge --remove-packages --help ;;
         config|diff|report|help) compadd -- --help ;;

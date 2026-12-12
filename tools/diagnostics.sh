@@ -36,6 +36,7 @@ check_services() {
 
 # Pin the opened file and bound open() if a concurrent replacement is a FIFO.
 diagnostic_read() {
+    # BusyBox timeout's detached timer must not extend a Fix worker's flock.
     timeout -s KILL 2 sh -c '
         file=$1; shift
         [ ! -L "$file" ] && [ -f "$file" ] || exit 1
@@ -43,7 +44,7 @@ diagnostic_read() {
         [ -f /proc/self/fd/3 ] && [ ! -L "$file" ] &&
             [ /proc/self/fd/3 -ef "$file" ] || exit 1
         exec "$@" <&3
-    ' sh "$@" 2>/dev/null
+    ' sh "$@" 9>&- 2>/dev/null
 }
 
 # Keep a validated manifest snapshot in diagnostic_records. Return 2 if

@@ -22,7 +22,7 @@ usage() {
                 report 'print a diagnostic summary for manual review' \
                 debloater 'review cleanup candidates' \
                 doctor 'choose a diagnostic mode' \
-                fix 'preview targeted fixes' \
+                fix 'preview fixes and restore missing copies' \
                 color 'replace a color in installed configs' \
                 uninstall 'remove managed files and restore backups' \
                 help 'show this help'
@@ -44,10 +44,11 @@ usage() {
         report) echo 'usage: shh report'
             echo 'Print a diagnostic summary. Review it before sharing.'
             example='shh report > report.txt' ;;
-        fix) echo 'usage: shh fix [--list | --check [ID] | --history]'
-            printf '%s\n' 'Open the read-only menu in a terminal. No fixes are applied.' \
+        fix) echo 'usage: shh fix [--list | --check [ID] | --apply ID | --history]'
+            printf '%s\n' 'Open the fix menu in a terminal. Only missing copies can be restored.' \
                 '  --list        List fixes and availability.' \
                 '  --check [ID]  Preview one or both fixes (fastfetch.logo, yazi.theme).' \
+                '  --apply ID    Review one copy and type FIX ID in a terminal to confirm.' \
                 '  --history     Show fix history. Previewing creates no entries.'
             example='shh fix --check fastfetch.logo' ;;
         debloater) echo 'usage: shh debloater [OPTION]'
@@ -118,6 +119,7 @@ if [ "${1:-}" = fix ]; then
              # fzf defaults can write history or run commands on selection.
              unset FZF_DEFAULT_OPTS FZF_DEFAULT_OPTS_FILE ;;
         2:--list:|2:--history:|2:--check:|3:--check:fastfetch.logo|3:--check:yazi.theme) ;;
+        3:--apply:fastfetch.logo|3:--apply:yazi.theme) ;;
         *) usage fix >&2; exit 2 ;;
     esac
     fix_environment
@@ -242,7 +244,8 @@ check_tools_enabled() {
     if [ -e "$config" ] || [ -L "$config" ]; then
         [ -f "$config" ] && [ -r "$config" ] || tools_error 'feature configuration unavailable'
         # Same last-value and comment rules as setting(), without sourcing lib.sh in report.
-        key=$(awk '/^shh_tools=/ { sub(/^shh_tools=/,""); sub(/#.*/,""); gsub(/[[:space:]]/,""); v=$0 }
+        # Bound open as well as read if a FIFO replaces the checked file.
+        key=$(timeout -s KILL 2 awk '/^shh_tools=/ { sub(/^shh_tools=/,""); sub(/#.*/,""); gsub(/[[:space:]]/,""); v=$0 }
             END {print (v=="" || v=="yes") ? "yes" : "no"}' "$config") ||
             tools_error 'feature configuration unavailable'
         [ "$key" = yes ] || tools_error 'disabled in shh config > Features'
@@ -252,7 +255,7 @@ check_tools_enabled() {
 load_module() {
     local module="$share/tools/$1.sh" key='' header lookup
     case "$1" in
-        diagnostics|debloater|fix) check_tools_enabled ;;
+        diagnostics|debloater|fix|fix-apply) check_tools_enabled ;;
         tui|config|components|update) ;;
         *) tools_error 'unknown module' ;;
     esac
@@ -266,7 +269,7 @@ load_module() {
         lookup=$module
         if [ -n "$legacy_root" ]; then
             case "$1" in
-                fix) tools_error 'fix requires an updated installation' ;;
+                fix|fix-apply) tools_error 'fix requires an updated installation' ;;
                 diagnostics|debloater) module="$share/$1.sh"; lookup=$module ;;
                 *) lookup="$HOME/.local/bin/shh"; module="$legacy_root/tools/$1.sh" ;;
             esac
@@ -357,6 +360,7 @@ case "${1:-}" in
                     else "$diagnostic_action" ${3:+"$3"}; fi ;;
     fix)            load_module diagnostics
                     load_fix
+                    case "${2:-}" in ''|--apply|--history) load_module fix-apply ;; esac
                     [ "$#" != 1 ] || load_module tui
                     shift; fix_main "$@" ;;
     debloater)      load_module debloater
