@@ -10,13 +10,14 @@ fix_history_record() {
     local file=$1 uid=$2 size
     [ -f "$file" ] && [ ! -L "$file" ] &&
         [ "$(stat -c '%u:%a:%h' "$file")" = "$uid:600:1" ] || return 1
-    size=$(stat -c %s "$file") && [ "$size" -le 256 ] || return 1
-    record=$(diagnostic_read "$file" cat) && [ "$size" -eq "$((${#record} + 1))" ]
+    size=$(stat -c %s "$file") && [ "$size" -le 4352 ] || return 1
+    # ash can count characters even after the dispatcher exports LC_ALL=C.
+    record=$(diagnostic_read "$file" cat) && [ "$size" -eq "$(printf '%s\n' "$record" | wc -c)" ]
 }
 
 fix_history_scan() (
     local root="${list%/*}/fix" uid dir row record status version record_id target digest found=0 requested=${1:-}
-    local fix_part fix_relative diagnostic_state diagnostic_key diagnostic_dst
+    local fix_part fix_relative diagnostic_state diagnostic_key diagnostic_dst source key mode
     uid=$(id -u) || return 1
     if [ -e "$root" ] || [ -L "$root" ]; then
         fix_history_dir "$root" "$uid" || return 1
@@ -33,12 +34,23 @@ fix_history_scan() (
             row=$1
             status=${row##*/}
             fix_history_record "$row" "$uid" || return 1
-            IFS="$tab" read -r version record_id target digest <<EOF
+            IFS="$tab" read -r version record_id target digest source <<EOF
 $record
 EOF
-            [ "$version" = 1 ] && fix_recipe "$record_id" && [ "$target" = ".config/$fix_relative" ] &&
-                [ "${#digest}" = 64 ] && [ "$record" = "1$tab$record_id$tab$target$tab$digest" ] || return 1
+            fix_recipe "$record_id" && [ "$target" = ".config/$fix_relative" ] &&
+                [ "${#digest}" = 64 ] || return 1
             case "$digest" in *[!a-f0-9]*) return 1 ;; esac
+            case "$version" in
+                1) [ "$record" = "1$tab$record_id$tab$target$tab$digest" ] || return 1
+                   mode=copy key=$digest ;;
+                2) [ "$record" = "2$tab$record_id$tab$target$tab$digest$tab$source" ] || return 1
+                   case "$source" in
+                       *[[:cntrl:]]*|*//*|*/../*|*/./*) return 1 ;;
+                       /*/config/"$fix_relative") mode=link key=$source ;;
+                       *) return 1 ;;
+                   esac ;;
+                *) return 1 ;;
+            esac
             case "$status" in
                 verified|failed) ;;
                 pending|partial|unverified)
@@ -47,13 +59,13 @@ EOF
                         return 1
                     fi
                     if [ -z "$requested" ]; then
-                        diagnostic_file "$digest" "$HOME/$target" || :
+                        diagnostic_file "$key" "$HOME/$target" || :
                         status="$status (current: $diagnostic_state)"
                     fi ;;
                 *) return 1 ;;
             esac
             found=1
-            [ -n "$requested" ] || printf '%s  %s  %s\n' "${dir##*/}" "$record_id" "$status" || return 1
+            [ -n "$requested" ] || printf '%s  %s  %s  %s\n' "${dir##*/}" "$record_id" "$mode" "$status" || return 1
         done
     fi
     if [ -z "$requested" ] && [ "$found" = 0 ]; then printf '%s\n' 'No fix history.'; fi
@@ -74,7 +86,10 @@ fix_history_begin() {
     fix_history_dir "$root" "$uid" || return 1
     dir=$(mktemp -d "$root/op.$stamp.XXXXXX") && fix_history_dir "$dir" "$uid" || return 1
     fix_operation_inode=$(stat -c '%d:%i' "$dir") || return 1
-    fix_intent="1$tab$1$tab.config/$fix_relative$tab$2"
+    case "${3:-}" in
+        /*) fix_intent="2$tab$1$tab.config/$fix_relative$tab$2$tab$3" ;;
+        *)  fix_intent="1$tab$1$tab.config/$fix_relative$tab$2" ;;
+    esac
     (
         umask 077
         set -C
@@ -103,12 +118,17 @@ fix_apply_fields() {
     printf '%s: %s\n' ID "$id" State "$fix_state" Action "$fix_action" \
         Source "$fix_source" Target "$fix_target" Mode "$fix_mode" \
         Risk low Privileges none Recovery 'Manual. No previous content is kept.' \
-        'Copy permissions' 0600 UID "$fix_uid" Distribution "$distro" Component "$fix_part" \
+        UID "$fix_uid" Distribution "$distro" Component "$fix_part" \
         'Manifest key' "$fix_key" 'Source SHA-256' "$fix_digest" \
         'Source identity' "$fix_source_identity" 'Target directory identity' "$fix_parent_identity" \
         'Manifest identity' "$fix_manifest_identity" 'Manifest SHA-256' "${fix_manifest_sum%% *}" \
         'Component table identity' "$fix_table_identity" 'Component table SHA-256' "${fix_table_sum%% *}" \
-        'Selection identity' "$fix_selection_identity" 'Selection SHA-256' "${fix_selection_sum%% *}"
+        'Selection identity' "$fix_selection_identity" 'Selection SHA-256' "${fix_selection_sum%% *}" || return 1
+    if [ "$fix_mode" = link ]; then
+        printf '%s: %s\n' 'Checkout identity' "$fix_checkout_identity" 'Checkout link identity' "$fix_anchor_identity"
+    else
+        printf '%s\n' 'Copy permissions: 0600'
+    fi
 }
 
 fix_apply_error() {
@@ -162,12 +182,7 @@ fix_apply_cleanup() {
     exit "$rc"
 }
 
-fix_copy_locked() {
-    local parent="${fix_target%/*}" target="./${fix_target##*/}" staged
-    local stage_file_identity diagnostic_state diagnostic_key diagnostic_dst rc=0
-
-    cd -P "$parent" && [ "$(stat -c '%d:%i:%u:%a' .)" = "$fix_parent_identity" ] ||
-        { fix_apply_error 'Cannot pin the confirmed target directory.'; return 1; }
+fix_stage_copy() {
     fix_stage=$(mktemp -d ./.shh-fix.XXXXXX) ||
         { fix_apply_error 'Cannot create private staging in the target directory.'; return 1; }
     case "$fix_stage" in
@@ -185,43 +200,80 @@ fix_copy_locked() {
         cd -P "$fix_stage" && [ "$(stat -c '%d:%i:%u:%a' .)" = "$fix_stage_identity" ] &&
             diagnostic_read "$fix_source" cat >./file
     ) || { fix_apply_error 'Cannot read the source into private staging.'; return 1; }
+}
+
+fix_published_matches() {
+    local checkout
+    if [ "$fix_mode" = copy ]; then
+        [ -f "$fix_target" ] && [ ! -L "$fix_target" ] &&
+            [ "$(stat -c '%d:%i:%u:%a' "$fix_target")" = "$stage_file_identity" ]
+    else
+        checkout=$(fix_link_checkout "$fix_uid" "$fix_anchor_identity" "$fix_checkout_identity") &&
+            [ "$checkout/config/$fix_relative" = "$fix_key" ] &&
+            fix_regular_file "$fix_key" "$fix_uid" &&
+            [ "$(stat -c '%d:%i:%u:%a' "$fix_key")" = "$fix_source_identity" ] &&
+            [ -L "$fix_target" ] && [ "$(stat -c %u "$fix_target")" = "$fix_uid" ] &&
+            [ "$(readlink -n "$fix_target" && printf .)" = "$fix_key." ]
+    fi
+}
+
+fix_publish_locked() {
+    local parent="${fix_target%/*}" target="./${fix_target##*/}" staged
+    local stage_file_identity diagnostic_state diagnostic_key diagnostic_dst rc=0
+
+    cd -P "$parent" && [ "$(stat -c '%d:%i:%u:%a' .)" = "$fix_parent_identity" ] ||
+        { fix_apply_error 'Cannot pin the confirmed target directory.'; return 1; }
+    if [ "$fix_mode" = copy ]; then fix_stage_copy || return 1; fi
     fix_apply_refresh || return 1
     (fix_history_pending) || { fix_apply_error 'The pending record changed.'; return 1; }
-    stage_file_identity=$(stat -c '%d:%i:%u:%a' "$staged") &&
-        [ "${stage_file_identity#*:*:}" = "$fix_uid:600" ] &&
-        [ -f "$staged" ] && [ ! -L "$staged" ] &&
-        diagnostic_file "$fix_key" "$parent/${fix_stage#./}/file" &&
-        [ "$diagnostic_state" = present ] ||
-        { fix_apply_error 'The staged copy failed verification.'; return 1; }
+    if [ "$fix_mode" = copy ]; then
+        stage_file_identity=$(stat -c '%d:%i:%u:%a' "$staged") &&
+            [ "${stage_file_identity#*:*:}" = "$fix_uid:600" ] &&
+            [ -f "$staged" ] && [ ! -L "$staged" ] &&
+            diagnostic_file "$fix_key" "$parent/${fix_stage#./}/file" &&
+            [ "$diagnostic_state" = present ] ||
+            { fix_apply_error 'The staged copy failed verification.'; return 1; }
+    fi
 
     [ "$(stat -c '%d:%i:%u:%a' .)" = "$fix_parent_identity" ] &&
         [ "$(stat -c '%d:%i:%u:%a' "$parent")" = "$fix_parent_identity" ] &&
-        [ ! -e "$target" ] && [ ! -L "$target" ] &&
-        fix_stage_matches && [ -f "$staged" ] && [ ! -L "$staged" ] &&
-        [ "$(stat -c '%d:%i:%u:%a' "$staged")" = "$stage_file_identity" ] ||
-        { fix_apply_error 'The directory, staged file or target changed before publication.'; return 1; }
+        [ ! -e "$target" ] && [ ! -L "$target" ] ||
+        { fix_apply_error 'The directory or target changed before publication.'; return 1; }
 
-    # A signal during 'ln' can leave the destination published.
+    if [ "$fix_mode" = copy ]; then
+        fix_stage_matches && [ -f "$staged" ] && [ ! -L "$staged" ] &&
+            [ "$(stat -c '%d:%i:%u:%a' "$staged")" = "$stage_file_identity" ] ||
+            { fix_apply_error 'The staged copy changed before publication.'; return 1; }
+    fi
+
+    # -T keeps a racing directory from becoming a destination directory.
     fix_phase=unverified
-    ln -T "$staged" "$target" || rc=$?
+    if [ "$fix_mode" = link ]; then
+        ln -sT "$fix_key" "$target" || rc=$?
+    else
+        ln -T "$staged" "$target" || rc=$?
+    fi
     if [ "$rc" != 0 ]; then
-        if [ "$rc" = 1 ] && [ "$(stat -c '%h' "$staged" 2>/dev/null)" = 1 ]; then
-            fix_phase=failed
+        if [ "$rc" = 1 ]; then
+            if [ "$fix_mode" = copy ]; then
+                [ "$(stat -c '%h' "$staged" 2>/dev/null)" != 1 ] || fix_phase=failed
+            elif [ ! -L "$target" ] || [ "$(readlink -n "$target" && printf .)" != "$fix_key." ]; then
+                fix_phase=failed
+            fi
         fi
-        fix_apply_error 'Could not publish the copy without replacing the target.'
+        fix_apply_error 'Could not publish without replacing the target.'
         return 1
     fi
 
     shh_safe_directory "$parent" "$fix_uid" &&
         [ "$(stat -c '%d:%i:%u:%a' "$parent")" = "$fix_parent_identity" ] &&
-        [ -f "$fix_target" ] && [ ! -L "$fix_target" ] &&
-        [ "$(stat -c '%d:%i:%u:%a' "$fix_target")" = "$stage_file_identity" ] &&
+        fix_published_matches &&
         diagnostic_file "$fix_key" "$fix_target" && [ "$diagnostic_state" = present ] &&
-        [ -f "$fix_target" ] && [ ! -L "$fix_target" ] &&
-        [ "$(stat -c '%d:%i:%u:%a' "$fix_target")" = "$stage_file_identity" ] &&
+        { [ "$fix_mode" = copy ] || diagnostic_file "$fix_digest" "$fix_key"; } &&
+        fix_published_matches &&
         [ "$(stat -c '%d:%i:%u:%a' "$parent")" = "$fix_parent_identity" ] &&
         fix_idle "${list%/*}" ||
-        { fix_apply_error 'The published copy failed verification. Review fix history.'; return 1; }
+        { fix_apply_error 'Postcheck failed. Review fix history.'; return 1; }
     fix_phase=verified
 }
 
@@ -241,10 +293,10 @@ fix_apply_locked() {
 
     fix_apply_refresh || exit 1
     fix_history_ready "$id" || { fix_apply_error 'History requires review before applying this fix.'; exit 1; }
-    fix_history_begin "$id" "$fix_digest" ||
-        { fix_apply_error 'Cannot record a pending fix. No copy was published.'; exit 1; }
+    fix_history_begin "$id" "$fix_digest" "$fix_key" ||
+        { fix_apply_error 'Cannot record a pending fix. Nothing was published.'; exit 1; }
     fix_phase=failed
-    fix_copy_locked || exit 1
+    fix_publish_locked || exit 1
     exit 0
 }
 
@@ -254,7 +306,7 @@ fix_apply() {
     local fix_mode fix_reason fix_recorded fix_actual fix_digest fix_uid fix_key
     local fix_source_identity fix_parent_identity fix_manifest_identity fix_manifest_sum
     local fix_table_identity fix_table_sum fix_selection_identity fix_selection_sum
-    local confirmed_plan
+    local confirmed_plan fix_checkout_identity fix_anchor_identity
     fix_recipe "$id" || { usage fix >&2; return 2; }
     [ -t 0 ] && [ -t 1 ] && [ -t 2 ] || { fix_apply_error 'Apply requires a terminal on stdin, stdout and stderr.'; return 1; }
     command -v shh_acquire_operation_lock >/dev/null && command -v flock >/dev/null ||

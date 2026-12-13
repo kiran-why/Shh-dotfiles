@@ -22,7 +22,7 @@ usage() {
                 report 'print a diagnostic summary for manual review' \
                 debloater 'review cleanup candidates' \
                 doctor 'choose a diagnostic mode' \
-                fix 'preview fixes and restore missing copies' \
+                fix 'preview fixes and restore missing copies or links' \
                 color 'replace a color in installed configs' \
                 uninstall 'remove managed files and restore backups' \
                 help 'show this help'
@@ -45,10 +45,10 @@ usage() {
             echo 'Print a diagnostic summary. Review it before sharing.'
             example='shh report > report.txt' ;;
         fix) echo 'usage: shh fix [--list | --check [ID] | --apply ID | --history]'
-            printf '%s\n' 'Open the fix menu in a terminal. Only missing copies can be restored.' \
+            printf '%s\n' 'Restore a missing copy or symbolic link. Existing entries are never replaced.' \
                 '  --list        List fixes and availability.' \
                 '  --check [ID]  Preview one or both fixes (fastfetch.logo, yazi.theme).' \
-                '  --apply ID    Review one copy and type FIX ID in a terminal to confirm.' \
+                '  --apply ID    Review one fix and type FIX ID in a terminal to confirm.' \
                 '  --history     Show fix history. Previewing creates no entries.'
             example='shh fix --check fastfetch.logo' ;;
         debloater) echo 'usage: shh debloater [OPTION]'

@@ -23,6 +23,33 @@ fix_regular_file() {
     [ "${entry%:*}" = "$uid" ] && [ "$((0${entry#*:} & 022))" = 0 ]
 }
 
+# Match the raw anchor to the canonical checkout and check confirmed identities.
+fix_link_checkout() {
+    local LC_ALL=C uid="$1" anchor="$share/lib.sh" checkout identity owner
+    shh_safe_directory "$share" "$uid" && [ -L "$anchor" ] &&
+        identity=$(stat -c '%d:%i:%u:%a' "$anchor") || return 1
+    owner=${identity#*:*:}
+    [ "${owner%:*}" = "$uid" ] && [ "${2:-$identity}" = "$identity" ] || return 1
+    checkout=$(linked_checkout 2>/dev/null) || return 1
+    case "$checkout" in *[[:cntrl:]]*) return 1 ;; /*) ;; *) return 1 ;; esac
+    if [ "$from_repo" = 1 ]; then
+        [ "$repo" = "$checkout" ] || return 1
+    else
+        [ "$(readlink -f "$cli_dir/${0##*/}")" = "$checkout/tools/shh" ] || return 1
+    fi
+    shh_safe_directory "$checkout" "$uid" &&
+        fix_regular_file "$checkout/lib/lib.sh" "$uid" &&
+        fix_regular_file "$checkout/install.sh" "$uid" &&
+        fix_regular_file "$checkout/tools/shh" "$uid" &&
+        fix_regular_file "$checkout/lib/link.sh" "$uid" &&
+        [ "$(readlink -n "$anchor" && printf .)" = "$checkout/lib/lib.sh." ] &&
+        [ "$(stat -c '%d:%i:%u:%a' "$anchor")" = "$identity" ] || return 1
+    if [ -n "${3:-}" ]; then
+        [ "$(stat -c '%d:%i:%u:%a' "$checkout")" = "$3" ] || return 1
+    fi
+    printf '%s\n' "$checkout"
+}
+
 fix_idle() {
     local lock="$1/.link-lock"
     if [ -n "${fix_lock_identity:-}" ]; then
@@ -39,16 +66,13 @@ fix_idle() {
 }
 
 fix_component() {
-    local uid="$1" table="$components_file" checkout row group default config_dir="${shh_config%/*}"
+    local uid="$1" checkout="$2" table="$components_file" row group default config_dir="${shh_config%/*}"
     local snapshot='' table_snapshot parser choice del
     case "$distro" in kiss|artix|void) ;; *) fix_block 'Unsupported distribution.'; return 1 ;; esac
 
-    if [ -L "$table" ]; then
-        [ "$from_repo" = 0 ] && [ -L "$share/lib.sh" ] &&
-            shh_safe_directory "${table%/*}" "$uid" &&
-            checkout=$(linked_checkout 2>/dev/null) ||
-            { fix_block 'The linked checkout is unavailable.'; return 1; }
-        [ "$(readlink -n "$table" && printf .)" = "$checkout/components/${distro}_components.txt." ] ||
+    if [ "$fix_mode" = link ] && [ "$from_repo" = 0 ]; then
+        [ -L "$table" ] && [ "$(stat -c '%u' "$table")" = "$uid" ] &&
+            [ "$(readlink -n "$table" && printf .)" = "$checkout/components/${distro}_components.txt." ] ||
             { fix_block 'The component table link has an unexpected target.'; return 1; }
         table="$checkout/components/${distro}_components.txt"
     fi
@@ -136,7 +160,7 @@ fix_component() {
 }
 
 fix_plan() {
-    local LC_ALL=C uid state="${list%/*}" parent key checkout sum rc=0 current_mode="$mode_now"
+    local LC_ALL=C uid state="${list%/*}" parent key checkout anchor_key sum rc=0 current_mode
     local diagnostic_records diagnostic_key diagnostic_dst diagnostic_state
 
     fix_state=unknown fix_mode=unknown fix_action=none fix_reason=
@@ -150,11 +174,12 @@ fix_plan() {
     [ -x "$state" ] && fix_regular_file "$list" "$uid" ||
         { fix_block 'The installation manifest is unsafe or unavailable.'; return 1; }
     fix_idle "$state" || return 1
+    if [ -L "$share/lib.sh" ]; then current_mode=link; else current_mode=copy; fi
+    [ "$current_mode" = "$mode_now" ] ||
+        { fix_block 'The installation mode changed.'; return 1; }
     if [ "$fix_apply_plan" = 1 ]; then
         [ "$uid" != 0 ] || { fix_block 'Fix requires an unprivileged user.'; return 1; }
-        if [ -L "$share/lib.sh" ]; then current_mode=link; else current_mode=copy; fi
-        [ "$mode_now" = copy ] && [ "$current_mode" = copy ] ||
-            { fix_block 'Apply supports copy installations only.'; return 1; }
+        fix_anchor_identity= fix_checkout_identity=
         fix_manifest_identity=$(stat -c '%d:%i:%u:%a' "$list") ||
             { fix_block 'The installation manifest is unavailable.'; return 1; }
     fi
@@ -194,14 +219,26 @@ fix_plan() {
         case "$fix_actual" in *[[:cntrl:]]*) fix_actual='(contains control characters)' ;; esac
     fi
 
-    fix_component "$uid" || return 1
     case "$fix_mode" in
         link)
-            [ -L "$share/lib.sh" ] && checkout=$(linked_checkout 2>/dev/null) ||
-                { fix_block 'The linked checkout is unavailable.'; return 1; } ;;
+            if [ "$fix_apply_plan" = 1 ]; then
+                fix_anchor_identity=$(stat -c '%d:%i:%u:%a' "$share/lib.sh") ||
+                    { fix_block 'The checkout link identity is unavailable.'; return 1; }
+            fi
+            checkout=$(fix_link_checkout "$uid" "${fix_anchor_identity:-}") ||
+                { fix_block 'The linked checkout is unsafe or unavailable.'; return 1; }
+            anchor_key=$(printf '%s\n' "$diagnostic_records" |
+                SHH_FIX_ANCHOR="$share/lib.sh" awk -F '\t' '$2 == ENVIRON["SHH_FIX_ANCHOR"] { print $1; exit }') &&
+                [ "$anchor_key" = "$checkout/lib/lib.sh" ] ||
+                { fix_block 'The checkout link differs from the installation manifest.'; return 1; }
+            if [ "$fix_apply_plan" = 1 ]; then
+                fix_checkout_identity=$(stat -c '%d:%i:%u:%a' "$checkout") ||
+                    { fix_block 'The checkout directory identity is unavailable.'; return 1; }
+            fi ;;
         copy)
             if [ "$from_repo" = 1 ]; then checkout=$repo; else checkout="$HOME/Shh-dotfiles"; fi ;;
     esac
+    fix_component "$uid" "$checkout" || return 1
     case "$checkout" in
         *[[:cntrl:]]*) fix_block 'The checkout path contains control characters.'; return 1 ;;
         /*) fix_source="$checkout/config/$fix_relative" ;;
@@ -242,6 +279,14 @@ fix_plan() {
             [ "$(stat -c '%d:%i:%u:%a' "$parent")" = "$fix_parent_identity" ] &&
             [ ! -e "$fix_target" ] && [ ! -L "$fix_target" ] ||
             { fix_block 'The target directory or target state changed.'; return 1; }
+        case "$fix_mode" in
+            link)
+                [ "$(fix_link_checkout "$uid" "$fix_anchor_identity" "$fix_checkout_identity")" = "$checkout" ] ||
+                    { fix_block 'The linked checkout changed.'; return 1; } ;;
+            copy)
+                [ ! -L "$share/lib.sh" ] ||
+                    { fix_block 'The installation mode changed.'; return 1; } ;;
+        esac
         fix_uid=$uid
         fix_key=$key
     fi
@@ -251,6 +296,7 @@ fix_plan() {
 fix_view() {
     local view="$1" id="$2" status fix_part fix_relative fix_state fix_action fix_source fix_target
     local fix_mode fix_reason fix_recorded fix_actual fix_digest fix_apply_plan=0 fix_lock_identity=
+    local fix_anchor_identity=
     fix_recipe "$id" || return 2
     if fix_plan; then
         status=applicable
@@ -287,7 +333,7 @@ fix_hints() {
 
 fix_menu_lines() {
     printf '%s\n' "available${tab}Available fixes >" "history${tab}History >"
-    [ "$mode_now" != copy ] || printf '%s\n' "apply${tab}Apply missing copy >"
+    printf '%s\n' "apply${tab}Apply missing $mode_now >"
     printf '%s\n' ":back${tab}Back"
 }
 
@@ -300,7 +346,7 @@ fix_menu_act() {
     case "$1" in
         available) loop 'Available fixes' 'Enter: preview   Esc: back' fix_catalog_lines fix_menu_act; return ;;
         history) fix_history || return 1 ;;
-        apply) loop 'Apply missing copy' 'Enter: review   Esc: back' fix_apply_lines fix_menu_act; return ;;
+        apply) loop "Apply missing $mode_now" 'Enter: review   Esc: back' fix_apply_lines fix_menu_act; return ;;
         apply:*) fix_apply "${1#apply:}" || : ;;
         *) fix_view check "$1" || return 1 ;;
     esac
